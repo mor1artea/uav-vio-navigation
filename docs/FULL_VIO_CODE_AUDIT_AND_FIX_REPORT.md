@@ -348,3 +348,17 @@ disarmed, collects machine-readable evidence, and says for each artifact why it 
 **PARTIALLY READY - REMAINING BLOCKERS.** Ready for the next Level 3 step (offline replay of Solia's
 SITL recordings with the fixed monitor). Not ready for Level 4 or 5: the MAVLink output and a live
 module do not exist, and the closed-loop estimator configuration is not decided.
+
+## Addendum: rendered images, tracker inside the replay
+
+Session: `tools/gen_synthetic.py fig8_tilt --speed 12 --radius 50 --height 25`, rendered with
+`tools/render_ground.py fig8_tilt fig8_tilt_img --duration 30` (764 frames), replayed with
+`config/vio.yaml`, `replay_synthetic.yaml`, `replay_render.yaml` on this branch.
+
+| Run | ATE | Monitor | Notes |
+|---|---|---|---|
+| no fault | 0.119 % | GOOD 96.9 %, no frozen or lock-out fails | tracker 5.05 ms per frame with PNG decoding, filter 0.74 + visual 1.34 ms per update frame (container CPU) |
+| `--inject frozen:12:4` | 0.315 % | DEGRADED then LOST during the freeze, GOOD again after it | 19 frozen fails: KLT on a repeated image gives exactly zero motion, as assumed |
+| `--inject blackout:12:3` | 0.191 % | DEGRADED, LOST, back to GOOD | |
+
+So the frozen check works on real KLT tracks and did not fire on the clean render.
