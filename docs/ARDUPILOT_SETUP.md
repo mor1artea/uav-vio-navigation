@@ -213,8 +213,12 @@ What this means for our output:
   SITL yet.
 - LOST: ODOMETRY with `quality = -1` and NaN position and velocity. Not fused, still logged.
   "Very large covariance" is not used, because the EKF clamps it to 10 m and would still fuse it.
-- DEGRADED: position covariance grows, quality drops. The whole velocity is sent as NaN once its
-  sigma (including vz) is more than about 3x `VISO_VEL_M_NSE`.
+- DEGRADED: the filter's covariance is sent as it is (DESIGN.md section 7); it does not grow by
+  itself (in a long hover about 0.2 m is claimed while the error reaches about 0.8 m). Only the
+  quality value drops, and it stays at or above `VISO_QUAL_MIN`, so the EKF still fuses it. The
+  whole velocity is sent as NaN once its sigma (including vz) is more than about 3x
+  `VISO_VEL_M_NSE`. DEGRADED also covers "no landmark and few tracks" and "landmarks older
+  than 60 s" (DESIGN.md section 11, "Long hover"): the data is still used, the quality only warns.
 
 ## 4. Timing and VISO_DELAY_MS
 

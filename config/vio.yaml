@@ -99,7 +99,8 @@ filter:
   max_landmarks: 25              # long-lived points for hover
   landmark_max_view_change_deg: 5.0  # drift guard: KLT drifts when the view of a point changes; a
                                  # landmark is dropped once its viewing direction turned this much
-  landmark_max_age_s: 60.0       # and after this at the latest
+  landmark_max_age_s: 600.0      # and after this at the latest. 60 s lost the hover position
+                                 # (long hover, DESIGN.md)
   landmark_speed_max: 4.0        # m/s: landmarks are only made when flying this slowly (into hover)
   landmark_min_parallax_deg: 3.0 # a landmark keeps its depth in the state: it needs a well known depth
   chi2_probability: 0.95

@@ -1,6 +1,6 @@
 # Handoff
 
-For developers joining the project. Read `README.md` first. Updated 2026-11-27. The history of how
+For developers joining the project. Read `README.md` first. Updated 2026-11-29. The history of how
 we got here is in git and in `docs/DESIGN.md` section 11; this file is only the current state.
 
 "The owner" is the person responsible for the drone and the project; "you" and "your decision" in
@@ -17,7 +17,7 @@ All offline, on a Linux PC. Nothing runs on the drone or the Pi, nothing has bee
 | Synthetic generator, ground renderer | done, reviewed | `tools/gen_synthetic.py`, `tools/render_ground.py` |
 | Front end: camera models, KLT tracker, sky mask | done, reviewed | `src/frontend.cpp`, `src/camera_model.cpp`, `vio_track` |
 | Filter: right-invariant error-state EKF, MSCKF update, landmarks, online td, baro, joint gate, moving origin | done, reviewed | `src/filter.cpp`, `src/msckf.cpp` |
-| Quality monitor (GOOD / DEGRADED / LOST, score, logged only) | done, reviewed | `src/quality.cpp` |
+| Quality monitor (GOOD / DEGRADED / LOST, score, two DEGRADED caps, logged only) | done, reviewed | `src/quality.cpp`, DESIGN.md 11 "Long hover" |
 | Fault injection (`vio_replay --inject`) | done, reviewed | `src/inject.cpp` |
 | IMU gap noise switch (off) | implemented, **not reviewed** | `src/filter.cpp`, DESIGN.md 11 "IMU gap noise" |
 | Accel delay compensation, `gen_synthetic.py --fc-imu` | implemented, **not reviewed** | `src/imu_propagation.cpp`, DESIGN.md 11 "Piece 3" |
@@ -59,10 +59,17 @@ SITL sessions are marked as FC-filtered (DESIGN.md 11 "Piece 3"), a more dynamic
   coding error. Midpoint linearization removes most of it on synthetic data (13.1 % to 1.9 %), off.
   Flight rule for now: weave on long legs (ARDUPILOT_SETUP.md section 8).
 - **The quality monitor does not see that error.** On those sets 78-84 % of the rows with more than
-  1 m/s velocity error are GOOD, the same share as overall; the velocity sigma stays at 0.66 m/s
-  (0.56-0.79). Only the 25 m/s speed check reacts, when the estimate is about twice the true speed.
+  1 m/s velocity error are GOOD, the same share as overall (the caps do not change that); the
+  velocity sigma stays at 0.66 m/s (0.56-0.79). Only the 25 m/s speed check reacts, when the estimate
+  is about twice the true speed.
   The logged "low excitation" flag (E1) fires on these sets but also on 57 % of S-turn frames and on
   99 % of a 9 km flight whose error stays small.
+- **Long hover** (in part fixed by the landmark age limit 600 s, DESIGN.md 11 "Long hover"): a 180 s
+  hover ends 0.75 m off on the render (was 15 m), 1.5 m (0.22-204) on synthetic data, where chance
+  drops still empty the landmarks; 4 of 20 synthetic runs grow > 10 m in the flight after it. Sigma
+  about 0.2 m against 0.8 m real; the old-landmarks cap says so but clears at departure while the
+  error stays. One render, nothing real, nothing over 180 s, departure only with S-turns. A hover
+  without landmarks and the vertical takeoff are not fixed.
 - **Overconfident covariance:** EuRoC position NEES about 60-70 (honest is 3); low-contrast render
   10 (2.0-28); hover render 4.6; long synthetic flights 4-5; 1-3 s after a 10 s camera blackout on the
   render 5-7; after a 0.5 s IMU gap (switch off) velocity NEES 10-25 for up to 4 s.
@@ -95,7 +102,8 @@ SITL sessions are marked as FC-filtered (DESIGN.md 11 "Piece 3"), a more dynamic
 | `imu.td_estimate_online` | on | see td above |
 
 Placeholders, not tuned: all quality limits, the gap noise values, the IMU noise densities (the FC
-stream has not been measured), `pixel_noise_px` 1.0, update stride 6, track age cap 72.
+stream has not been measured), `pixel_noise_px` 1.0, update stride 6, track age cap 72, landmark age
+limit 600 s (60 s lost the hover position; tested up to 180 s hovers).
 
 ## 5. Things to remember
 
@@ -114,7 +122,8 @@ stream has not been measured), `pixel_noise_px` 1.0, update stride 6, track age 
   the quality columns are listed at the top of `src/tools/vio_replay.cpp`.
 - Results depend on the distance from the start without the moving origin; a km-scale test must
   really fly far from its start.
-- Long runs: start them detached (`setsid nohup ... &`). On WSL2 with about 8 GB of RAM, run at most 4
+- Long runs: start them detached (`setsid nohup ... &`) from an analysis folder, not from the repo,
+  and make loop variables in shell functions `local`. On WSL2 with about 8 GB of RAM, run at most 4
   replays at a time (one replay 70-360 MB, one generator up to 300 MB), do not generate sessions while
   replaying, and stop when free disk drops below 10 GB.
 - ArduPilot behaviour is checked against the 4.6.3 source, not on the FC; the quirks we rely on need a

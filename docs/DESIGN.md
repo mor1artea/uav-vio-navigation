@@ -9,15 +9,15 @@ How to read this document (note added 2026-11-27 for new readers):
   numbers, findings, corrections and decisions, in the order they happened. Later entries can
   correct earlier ones. For the current state read `docs/HANDOFF.md`; use section 11 to look up the
   details behind a number or a decision. The step 4 entries ("Step 4 plan", "Piece 1-3", "IMU gap
-  noise") are the newest.
+  noise", "Long hover") are the newest.
 - Section 13 is the dynamic covariance proposal and its measurements; part a is built (off).
 - "You" and "your decision" mean the project owner. Folders named `~/datasets/analysis/...` hold
   the runs and throwaway scripts of past experiments; they are on the owner's machine, not in the
   repo.
 
 Status: Stage 0 approved 2026-11-23. Stage 1a (offline VIO on a PC) in progress: steps 1-3 done,
-step 4 pieces 1-3 done (piece 3 and the IMU gap noise switch not reviewed yet), piece 4 and step 5
-left. Nothing of the live module exists yet.
+step 4 pieces 1-3 and the long hover fix done (piece 3 and the IMU gap noise switch not reviewed yet),
+piece 4 and step 5 left. Nothing of the live module exists yet.
 
 Goal: a VIO module on a Raspberry Pi 5 that gives ArduCopter position and velocity over MAVLink
 on a drone that has no GNSS at all, for real 2-5 km flights. The FC keeps attitude (IMU + external
@@ -284,7 +284,9 @@ the hard part, and these are the costs:
   rule, with a test that its covariance is honest).
 - GOOD: ODOMETRY with position, velocity, honest covariance, quality 50-100.
 - DEGRADED: the filter's covariance as it is (the time-based inflation first planned here was dropped
-  on 2026-11-26), quality 1-49. Velocity is sent as NaN once its
+  on 2026-11-26), quality from `output.viso_qual_min` (10) to 49, so the FC still fuses it. Also held
+  in DEGRADED, though every check passes: no landmark and few tracks, or landmarks older than 60 s
+  (section 11, "Long hover"). Velocity is sent as NaN once its
   sigma is more than about 3x `VISO_VEL_M_NSE`, because ArduPilot ignores our velocity covariance
   and NaN is the only way to stop it fusing a bad velocity. In 4.6.3 the vertical velocity is always
   fused together with the horizontal one, so the vz sigma counts in that test too.
@@ -1735,6 +1737,86 @@ same seed. `sensor.yaml` says `fc_filtered: true` and lists the settings and the
   cross-correlation (CALIBRATION.md step 3) matters.
 - Not checked: SITL; more dynamic motion; the RPM-dependent gyro delay (notches); the gap noise switch
   together with the FC gaps (20-60 ms gaps would get it).
+
+**Long hover (2026-11-29: landmark age limit 600 s, two monitor caps, scenario `hover_depart`).**
+Analysis folders `hover_2026-11-29` (cause) and `depart_2026-11-29` (hover then fly, caps). Median
+and range over 20 seeds or start times.
+
+- Problem: in a hover longer than about a minute the position ran away. 180 s render
+  (`approach_hover180_img`): horizontal error at 180 s 15 m (1.4-55). Synthetic 180 s hover: 11 m
+  (0.5-158) at the end.
+- Cause: in a hover only the landmarks hold the position; the MSCKF tracks have almost no parallax.
+  Landmarks are made only below 4 m/s with 3 deg parallax, so a still hover makes no new ones. The
+  ones made on the approach leave by the age limit (then 60 s, the main cause), by two chi2 failures
+  in a row (chance drops on synthetic data: those landmarks were right, landmark NEES 1.1-1.3; on
+  real tracking the same guard also catches real drift) or by the view change. By about 70 s none is
+  left and the position drifts.
+- Tried, not taken: dropping a landmark only on failures above 99.9 %, or on 3 of its last 5 (no
+  help, worse tails); `track_drift` on (worse).
+- Change: `filter.landmark_max_age_s` 60 to 600 s. 180 s render: 0.75 m (0.36-1.02) at 180 s instead
+  of 15 m. Synthetic 180 s hover: 1.5 m (0.22-204) instead of 11 m; there the landmarks are still lost
+  by chance drops during the hover.
+- Hover, then fly away: scenario `hover_depart` in `tools/gen_synthetic.py` (approach and hover as
+  `approach_hover`, then 4 s of acceleration to `--speed` and 60 s of flight with 30 m S-turns). One
+  render per hover length (20 starts) and 20 synthetic seeds:
+
+| Hover, limit | error at departure, m | growth after departure, m | runs growing > 10 m | velocity error after, run max, m/s | position NEES after |
+|---|---|---|---|---|---|
+| render, 20 s (either limit) | 0.20 (0.11-0.47) | 6.2 (2.0-8.2) | 0 | 0.31 (0.23-0.36) | 3.0 (1.1-5.4) |
+| render, 180 s, 60 s | 24 (2.4-160) | 18 (2.9-106) | 14 | 1.3 (0.43-14) | 17 (2.4-86) |
+| render, 180 s, 600 s | 0.79 (0.10-1.55) | 2.2 (0.15-4.3) | 0 | 0.26 (0.20-0.30) | 5.1 (1.7-12.6) |
+| synthetic, 20 s (either limit) | 0.17 (0.01-0.42) | 3.7 (1.2-9.3) | 0 | 0.27 (0.21-0.48) | 2.7 (0.4-5.2) |
+| synthetic, 180 s, 60 s | 6.8 (0.28-726) | 22 (4.6-4063) | 19 | 1.7 (0.34-133) | 23 (3.7-218) |
+| synthetic, 180 s, 600 s | 0.58 (0.04-120) | 5.6 (0.25-88) | 4 | 0.35 (0.22-11) | 4.2 (1.5-42) |
+
+- Render: the old landmarks do no harm after departure. They are gone 1.8 s (1.6-2.0) after it and
+  no track or update is rejected. The smaller growth than after the short hover is not a benefit:
+  one scene and one noise draw each, and the synthetic sets show the opposite.
+- Synthetic, 600 s: at departure 0 landmarks (at most 1, gone at most 1.8 s later); the last one
+  was lost by a chance drop at 158 s (57-189). One run reached 120 m during the hover.
+- Monitor caps (`include/vio/quality.h`, config `quality.few_tracks` and `quality.old_landmark_age_s`,
+  log column `q_caps`). Each holds the state at DEGRADED with the score at least
+  `output.viso_qual_min`, so the FC still fuses. They are not failed frames: LOST is entered and left
+  as before. GOOD returns after 5 frames in a row without them. Passive, like the whole monitor.
+  - a, few tracks: no landmark in the state and fewer than 3 MSCKF tracks used in the updates of the
+    last 1 s. Off while the filter is still and until 1 s of updates is collected.
+  - b, old landmarks: the oldest landmark in the state is older than 60 s. In a long hover the
+    covariance is then too small (180 s render at departure: sigma 0.21 m, error 0.79 m). It clears
+    when those landmarks are gone, although the error they let in stays in the position.
+
+| Set (20 runs, limit 600 s) | GOOD %, before / after | GOOD among rows with velocity error > 1 m/s, before / after | rows with cap a / b, % |
+|---|---|---|---|
+| EuRoC MH_01 | 63 / 60 | no rows | 6.6 / 0 |
+| takeoff, sharp | 77 / 62 | 31 / 0 | 20 / 0 |
+| takeoff, gentle | 3.6 / 0.8 | 1 / 0 | 77 / 0 |
+| synthetic hover 180 s | 96 / 46 | 91 / 1 | 12 / 30 |
+| synthetic hover 60 s | 97 / 94 | no rows | 0 / 2.9 |
+| render, hover 60 s | 97 / 94 | no rows | 0 / 3.0 |
+| synthetic liftoff and 60 s hover | 70 / 55 | 13 / 0 | 38 / 0 |
+| synthetic hover (`--scenario hover`) | 45 / 5 | 26 / 2 | 71 / 0 |
+| render, hover 180 s | 99 / 34 | no rows | 0 / 65 |
+| hover 180 s then fly, synthetic | 97 / 55 | 37 / 11 | 3 / 36 |
+| hover 180 s then fly, render | 99 / 49 | no rows | 0 / 50 |
+
+  Every other set (straight and loop legs, figure8, the 24 km flight, the tilt and low renders)
+  changes by 0.2 points or less. The constant-speed legs stay GOOD on 78-83 % of their rows with
+  more than 1 m/s velocity error (the blind spot). With the old 60 s limit cap a took the 180 s
+  render from 83 to 20 % GOOD among those rows.
+- Checked: the filter columns are the same text as before the caps in 701 runs (timings excluded); cap
+  a equals the offline rule on all 1.26 million rows; one unit test per cap, each fails without it.
+  With the 600 s limit the filter columns differ from 60 s only on hover sets: the long hovers and
+  hover then fly (above), the liftoff with 60 s hover (2 of 20 runs, the same medians) and the 60 s
+  hovers, where landmarks pass 60 s at the very end (synthetic 19 of 20 runs, render 20 of 20; ATE
+  0.19 and 0.30 m, NEES 1.5 and 4.6, unchanged). EuRoC and every flight set: identical.
+- Not solved:
+  - the covariance is overconfident in a long hover: about 0.2 m claimed, about 0.8 m real;
+  - the old-landmarks flag clears at departure while the error stays;
+  - the evidence is one rendered scene plus synthetic sets, nothing real;
+  - synthetic: 4 of 20 runs still grow more than 10 m after a 180 s hover;
+  - a hover without landmarks and the vertical takeoff are not fixed; the constant-speed blind spot
+    is unchanged;
+  - nothing is tested for hovers longer than 180 s;
+  - the departure is tested only with S-turns.
 
 Open after the review fixes, the moving origin, part a, the EuRoC liftoff check and stage 4:
 

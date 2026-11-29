@@ -94,7 +94,7 @@ struct MsckfConfig {
     double min_parallax_deg = 1.0;
     double chi2_probability = 0.95;
     int max_landmarks = 25;
-    double landmark_max_age_s = 60.0;           // safety limit
+    double landmark_max_age_s = 600.0;          // safety limit
     double landmark_max_view_change_deg = 5.0;  // drift guard
     double landmark_speed_max = 4.0;  // m/s: landmarks are only made when this slow (hover)
     double landmark_min_parallax_deg = 3.0;
