@@ -14,15 +14,17 @@
 //     (where the velocity is sent as NaN); LOST when there was no good frame for lost_after_bad_s,
 //     or the velocity sigma is above vel_sigma_lost. Back to GOOD only after good_frames_to_recover
 //     good frames in a row, each with the velocity sigma at or below vel_sigma_degraded. LOST is
-//     left only to GOOD (or to DEGRADED while the cap holds, below). The monitor starts in DEGRADED.
+//     left only to GOOD (or to DEGRADED while a cap holds, below). The monitor starts in DEGRADED.
 //   - the position sigma does not change the state or the score (your decision, 2026-11-26).
-//   - a condition caps the state at DEGRADED (QualityResult::caps; the FC still fuses DEGRADED).
-//     It is not a failed frame: it does not count for LOST, and LOST is entered and left as before
-//     (after good_frames_to_recover good frames LOST goes to GOOD, or to DEGRADED while the
-//     condition holds). GOOD comes back after good_frames_to_recover frames in a row without it.
+//   - two conditions cap the state at DEGRADED (QualityResult::caps; the FC still fuses DEGRADED).
+//     They are not failed frames: they do not count for LOST, and LOST is entered and left as
+//     before (after good_frames_to_recover good frames LOST goes to GOOD, or to DEGRADED while a
+//     condition holds). GOOD comes back after good_frames_to_recover frames in a row without them.
 //     Few tracks: no landmark in the state and fewer than few_tracks_min MSCKF tracks used in all
 //     the updates of the last few_tracks_window_s (off while the filter is still, and until that
-//     much time of updates has been collected).
+//     much time of updates has been collected). Old landmarks: the oldest landmark in the state is
+//     older than old_landmark_age_s; once those landmarks are gone the flag clears, although the
+//     drift they let in stays in the position (DESIGN.md section 11, long hover).
 //
 // Score (DESIGN.md section 11): with m_v = clamp(1 - sigma_v / vel_sigma_degraded) and
 // m_l = clamp(1 - sigma_v / vel_sigma_lost), c = share of the applicable checks that pass, f = the
@@ -63,6 +65,7 @@ struct QualityConfig {
     int good_frames_to_recover = 5;
     double few_tracks_window_s = 1.0;  // caps, see above
     int few_tracks_min = 3;
+    double old_landmark_age_s = 60.0;
     int score_floor = 10;              // output.viso_qual_min: lowest DEGRADED score
     int grid_cols = 8, grid_rows = 6;  // tracker.grid, for counting occupied cells
     // E1, low excitation (log only)
@@ -84,8 +87,9 @@ struct FrameSignals {
     double td_change_ms = 0;
     double speed = 0;
     Eigen::Matrix3d C_vel = Eigen::Matrix3d::Zero();
-    int landmarks = 0;   // in the state after this update
-    bool still = false;  // zero-velocity update this frame (the drone stands)
+    int landmarks = 0;                  // in the state after this update
+    bool still = false;                 // zero-velocity update this frame (the drone stands)
+    double oldest_landmark_age_s = -1;  // -1: no landmark
 };
 
 enum class QualityState { GOOD = 0, DEGRADED = 1, LOST = 2 };
@@ -97,7 +101,7 @@ enum QualityFail : unsigned {
 };
 
 // Bits of QualityResult::caps: conditions that hold the state at DEGRADED.
-enum QualityCap : unsigned { CAP_FEW_TRACKS = 1 };
+enum QualityCap : unsigned { CAP_FEW_TRACKS = 1, CAP_OLD_LANDMARKS = 2 };
 
 struct QualityResult {
     QualityState state = QualityState::DEGRADED;

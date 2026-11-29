@@ -58,7 +58,7 @@ QualityResult QualityMonitor::update(const FrameSignals& s) {
     // without frames even a good frame starts from LOST.
     const bool timed_out = to_sec(s.t - last_good_) > cfg_.lost_after_bad_s;
     if (good) last_good_ = s.t;
-    // Cap (see quality.h).
+    // Caps (see quality.h).
     if (s.still) {
         used_.clear();
         window_start_ = -1;
@@ -72,6 +72,7 @@ QualityResult QualityMonitor::update(const FrameSignals& s) {
         const bool full = s.t - window_start_ >= window;
         if (full && s.landmarks == 0 && used < cfg_.few_tracks_min) r.caps |= CAP_FEW_TRACKS;
     }
+    if (s.oldest_landmark_age_s > cfg_.old_landmark_age_s) r.caps |= CAP_OLD_LANDMARKS;
 
     // Comparisons written so that a NaN sigma counts as too large.
     const bool good_v = good && r.sigma_v <= cfg_.vel_sigma_degraded;
@@ -85,12 +86,12 @@ QualityResult QualityMonitor::update(const FrameSignals& s) {
         good_in_row_ = good_v ? 1 : 0;
         clean_in_row_ = clean ? 1 : 0;
     } else if (state_ == QualityState::LOST) {
-        // Left as before; to DEGRADED instead of GOOD while the cap holds.
+        // Left as before; to DEGRADED instead of GOOD while a cap holds.
         if (good_in_row_ >= K) state_ = clean_in_row_ >= K ? QualityState::GOOD : QualityState::DEGRADED;
     } else if (clean_in_row_ >= K) {
         state_ = QualityState::GOOD;
     } else if (state_ == QualityState::GOOD) {
-        state_ = QualityState::DEGRADED;  // a failed check, the velocity sigma, or the cap
+        state_ = QualityState::DEGRADED;  // a failed check, the velocity sigma, or a cap
     }
     r.state = state_;
 

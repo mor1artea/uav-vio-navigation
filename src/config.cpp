@@ -151,6 +151,7 @@ QualityConfig quality_config(const YAML::Node& c) {
     q.score_floor = get(c, "output.viso_qual_min", q.score_floor);
     q.few_tracks_window_s = get(c, "quality.few_tracks.window_s", q.few_tracks_window_s);
     q.few_tracks_min = get(c, "quality.few_tracks.min_tracks", q.few_tracks_min);
+    q.old_landmark_age_s = get(c, "quality.old_landmark_age_s", q.old_landmark_age_s);
     q.excitation_window_s = get(c, "quality.excitation.window_s", q.excitation_window_s);
     q.excitation_min_range = get(c, "quality.excitation.min_lateral_accel_range", q.excitation_min_range);
     q.excitation_min_speed = get(c, "quality.excitation.min_speed_m_s", q.excitation_min_speed);

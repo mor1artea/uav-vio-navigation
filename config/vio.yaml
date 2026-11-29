@@ -180,6 +180,7 @@ quality:
   few_tracks:                    # DEGRADED (not LOST) while there is no landmark and fewer than min_tracks
     window_s: 1.0                # MSCKF tracks were used in the updates of the last window_s (quality.h)
     min_tracks: 3
+  old_landmark_age_s: 60.0       # DEGRADED while the oldest landmark in the state is older than this
   excitation:                    # E1, low excitation: logged only, changes nothing
     window_s: 10.0
     min_lateral_accel_range: 1.0 # m/s^2: flag when the sideways acceleration varied less than this

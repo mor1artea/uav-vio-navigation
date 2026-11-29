@@ -237,6 +237,27 @@ void test_cap_few_tracks() {
     check(n == 5, "with landmarks in the state: GOOD again after 5 frames", n);
 }
 
+void test_cap_old_landmarks() {
+    vio::QualityConfig cfg;
+    cfg.old_landmark_age_s = 60;
+    vio::QualityMonitor m(cfg);
+    vio::Timestamp t = 0;
+    vio::QualityResult r;
+    for (int i = 0; i < 6; ++i) {
+        vio::FrameSignals f = good_frame(t += kFrame);
+        f.landmarks = 10;
+        f.oldest_landmark_age_s = 59;
+        r = m.update(f);
+    }
+    const bool young_good = r.state == QualityState::GOOD;
+    vio::FrameSignals f = good_frame(t += kFrame);
+    f.landmarks = 10;
+    f.oldest_landmark_age_s = 61;
+    r = m.update(f);
+    check(young_good && r.caps == vio::CAP_OLD_LANDMARKS && r.state == QualityState::DEGRADED,
+          "oldest landmark 61 s with a 60 s limit: DEGRADED (59 s: GOOD)");
+}
+
 }  // namespace
 
 int main() {
@@ -247,6 +268,7 @@ int main() {
     test_excitation();
     test_imu_window();
     test_cap_few_tracks();
+    test_cap_old_landmarks();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

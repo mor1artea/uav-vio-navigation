@@ -20,8 +20,8 @@
 //   q_cells, q_pos_valid and q_vel_valid (what would be sent), q_poserr463 (posErr of ArduPilot
 //   4.6.3 from our position variances, before its clamps), e1_flag, e1_a_lat (m/s^2, NaN below the
 //   speed limit), e1_range (NaN until the window is full), img_brightness, img_blur (NaN without
-//   images), q_caps (QualityCap bits: 1 few tracks and no landmark; it holds the state at
-//   DEGRADED).
+//   images), q_caps (QualityCap bits: 1 few tracks and no landmark, 2 old landmarks; they hold the
+//   state at DEGRADED).
 // With --inject (vio/inject.h) one more column at the very end: fault, the bits (1 << kind) of the
 // faults active at the frame's camera time (1 blackout, 2 frozen, 4 outliers, 8 imu_gap, 16 td_step).
 
@@ -455,6 +455,8 @@ int main(int argc, char** argv) {
             sig.C_vel = C.block<3, 3>(6, 6);
             sig.landmarks = static_cast<int>(filter.landmarks().size());
             sig.still = k.zupt != 0;
+            for (const auto& l : filter.landmarks())
+                sig.oldest_landmark_age_s = std::max(sig.oldest_landmark_age_s, vio::to_sec(f.t - l.born));
             qn.q = monitor.update(sig);
             qn.out = vio::decide_output(qn.q, monitor, C.block<3, 3>(0, 0), quality_cfg);
             qn.poserr = vio::poserr_463(C.block<3, 3>(0, 0));
