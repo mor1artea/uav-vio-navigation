@@ -58,17 +58,39 @@ QualityResult QualityMonitor::update(const FrameSignals& s) {
     // without frames even a good frame starts from LOST.
     const bool timed_out = to_sec(s.t - last_good_) > cfg_.lost_after_bad_s;
     if (good) last_good_ = s.t;
+    // Cap (see quality.h).
+    if (s.still) {
+        used_.clear();
+        window_start_ = -1;
+    } else {
+        if (window_start_ < 0) window_start_ = s.t;
+        used_.emplace_back(s.t, s.msckf_used);
+        const auto window = static_cast<Timestamp>(cfg_.few_tracks_window_s * 1e9);
+        while (!used_.empty() && used_.front().first <= s.t - window) used_.pop_front();
+        int used = 0;
+        for (const auto& u : used_) used += u.second;
+        const bool full = s.t - window_start_ >= window;
+        if (full && s.landmarks == 0 && used < cfg_.few_tracks_min) r.caps |= CAP_FEW_TRACKS;
+    }
+
     // Comparisons written so that a NaN sigma counts as too large.
     const bool good_v = good && r.sigma_v <= cfg_.vel_sigma_degraded;
     const bool v_lost = !(r.sigma_v <= cfg_.vel_sigma_lost);
+    const bool clean = good_v && r.caps == 0;
     good_in_row_ = good_v ? good_in_row_ + 1 : 0;
+    clean_in_row_ = clean ? clean_in_row_ + 1 : 0;
+    const int K = cfg_.good_frames_to_recover;
     if (timed_out || v_lost) {
         state_ = QualityState::LOST;
         good_in_row_ = good_v ? 1 : 0;
-    } else if (good_in_row_ >= cfg_.good_frames_to_recover) {
+        clean_in_row_ = clean ? 1 : 0;
+    } else if (state_ == QualityState::LOST) {
+        // Left as before; to DEGRADED instead of GOOD while the cap holds.
+        if (good_in_row_ >= K) state_ = clean_in_row_ >= K ? QualityState::GOOD : QualityState::DEGRADED;
+    } else if (clean_in_row_ >= K) {
         state_ = QualityState::GOOD;
     } else if (state_ == QualityState::GOOD) {
-        state_ = QualityState::DEGRADED;  // this frame is not good (or its velocity sigma too large)
+        state_ = QualityState::DEGRADED;  // a failed check, the velocity sigma, or the cap
     }
     r.state = state_;
 

@@ -20,7 +20,8 @@
 //   q_cells, q_pos_valid and q_vel_valid (what would be sent), q_poserr463 (posErr of ArduPilot
 //   4.6.3 from our position variances, before its clamps), e1_flag, e1_a_lat (m/s^2, NaN below the
 //   speed limit), e1_range (NaN until the window is full), img_brightness, img_blur (NaN without
-//   images).
+//   images), q_caps (QualityCap bits: 1 few tracks and no landmark; it holds the state at
+//   DEGRADED).
 // With --inject (vio/inject.h) one more column at the very end: fault, the bits (1 << kind) of the
 // faults active at the frame's camera time (1 blackout, 2 frozen, 4 outliers, 8 imu_gap, 16 td_step).
 
@@ -78,7 +79,7 @@ std::string vio_header(bool quality, bool fault_column) {
     return h + ",static,n_msckf,n_landmarks,n_rejected,n_no_geometry,n_landmark_rejected,update_rejected,"
                "ms_track,ms_propagate,ms_update" +
            (quality ? std::string(",q_state,q_score,q_fails,q_sigma_v,q_features,q_cells,q_pos_valid,"
-                                  "q_vel_valid,q_poserr463,e1_flag,e1_a_lat,e1_range,img_brightness,img_blur")
+                                  "q_vel_valid,q_poserr463,e1_flag,e1_a_lat,e1_range,img_brightness,img_blur,q_caps")
                     : std::string()) +
            (fault_column ? ",fault" : "") + "\n";
 }
@@ -128,10 +129,10 @@ struct QualityNumbers {
 
 void write_quality(std::ofstream& out, const QualityNumbers& n) {
     char buf[256];
-    std::snprintf(buf, sizeof(buf), ",%d,%d,%u,%.4f,%d,%d,%d,%d,%.4f,%d,%.4f,%.4f,%.2f,%.2f",
+    std::snprintf(buf, sizeof(buf), ",%d,%d,%u,%.4f,%d,%d,%d,%d,%.4f,%d,%.4f,%.4f,%.2f,%.2f,%u",
                   static_cast<int>(n.q.state), n.q.score, n.q.fails, n.q.sigma_v, n.features, n.cells,
                   n.out.position_valid ? 1 : 0, n.out.velocity_valid ? 1 : 0, n.poserr, n.e1.flag ? 1 : 0,
-                  n.e1.a_lat, n.e1.range, n.brightness, n.blur);
+                  n.e1.a_lat, n.e1.range, n.brightness, n.blur, n.q.caps);
     out << buf;
 }
 
@@ -452,6 +453,8 @@ int main(int argc, char** argv) {
             sig.td_change_ms = t_prev_update >= 0 ? (filter.td() - td_prev_update) * 1e3 : 0;
             sig.speed = s.v.norm();
             sig.C_vel = C.block<3, 3>(6, 6);
+            sig.landmarks = static_cast<int>(filter.landmarks().size());
+            sig.still = k.zupt != 0;
             qn.q = monitor.update(sig);
             qn.out = vio::decide_output(qn.q, monitor, C.block<3, 3>(0, 0), quality_cfg);
             qn.poserr = vio::poserr_463(C.block<3, 3>(0, 0));

@@ -14,8 +14,15 @@
 //     (where the velocity is sent as NaN); LOST when there was no good frame for lost_after_bad_s,
 //     or the velocity sigma is above vel_sigma_lost. Back to GOOD only after good_frames_to_recover
 //     good frames in a row, each with the velocity sigma at or below vel_sigma_degraded. LOST is
-//     left only to GOOD. The monitor starts in DEGRADED.
+//     left only to GOOD (or to DEGRADED while the cap holds, below). The monitor starts in DEGRADED.
 //   - the position sigma does not change the state or the score (your decision, 2026-11-26).
+//   - a condition caps the state at DEGRADED (QualityResult::caps; the FC still fuses DEGRADED).
+//     It is not a failed frame: it does not count for LOST, and LOST is entered and left as before
+//     (after good_frames_to_recover good frames LOST goes to GOOD, or to DEGRADED while the
+//     condition holds). GOOD comes back after good_frames_to_recover frames in a row without it.
+//     Few tracks: no landmark in the state and fewer than few_tracks_min MSCKF tracks used in all
+//     the updates of the last few_tracks_window_s (off while the filter is still, and until that
+//     much time of updates has been collected).
 //
 // Score (DESIGN.md section 11): with m_v = clamp(1 - sigma_v / vel_sigma_degraded) and
 // m_l = clamp(1 - sigma_v / vel_sigma_lost), c = share of the applicable checks that pass, f = the
@@ -54,6 +61,8 @@ struct QualityConfig {
     double vel_sigma_degraded = 0.9;  // output.velocity_nan_sigma_factor * output.viso_vel_m_nse
     double vel_sigma_lost = 2.0;
     int good_frames_to_recover = 5;
+    double few_tracks_window_s = 1.0;  // caps, see above
+    int few_tracks_min = 3;
     int score_floor = 10;              // output.viso_qual_min: lowest DEGRADED score
     int grid_cols = 8, grid_rows = 6;  // tracker.grid, for counting occupied cells
     // E1, low excitation (log only)
@@ -75,6 +84,8 @@ struct FrameSignals {
     double td_change_ms = 0;
     double speed = 0;
     Eigen::Matrix3d C_vel = Eigen::Matrix3d::Zero();
+    int landmarks = 0;   // in the state after this update
+    bool still = false;  // zero-velocity update this frame (the drone stands)
 };
 
 enum class QualityState { GOOD = 0, DEGRADED = 1, LOST = 2 };
@@ -85,10 +96,14 @@ enum QualityFail : unsigned {
     FAIL_IMU_RATE = 32, FAIL_IMU_GAP = 64, FAIL_TD_CHANGE = 128, FAIL_SPEED = 256,
 };
 
+// Bits of QualityResult::caps: conditions that hold the state at DEGRADED.
+enum QualityCap : unsigned { CAP_FEW_TRACKS = 1 };
+
 struct QualityResult {
     QualityState state = QualityState::DEGRADED;
     int score = 1;
     unsigned fails = 0;     // QualityFail bits of this frame
+    unsigned caps = 0;      // QualityCap bits of this frame
     double sigma_v = 0;     // m/s
 };
 
@@ -97,14 +112,20 @@ public:
     explicit QualityMonitor(const QualityConfig& cfg) : cfg_(cfg) {}
     QualityResult update(const FrameSignals& s);
     // The output found the covariance unusable: LOST from here on, left only to GOOD as usual.
-    void force_lost() { state_ = QualityState::LOST; good_in_row_ = 0; }
+    void force_lost() {
+        state_ = QualityState::LOST;
+        good_in_row_ = clean_in_row_ = 0;
+    }
 
 private:
     QualityConfig cfg_;
     QualityState state_ = QualityState::DEGRADED;
     bool started_ = false;
     Timestamp last_good_ = 0;
-    int good_in_row_ = 0;
+    int good_in_row_ = 0;   // good frames in a row (velocity sigma included)
+    int clean_in_row_ = 0;  // the same, and no cap
+    std::deque<std::pair<Timestamp, int>> used_;  // MSCKF tracks used per update, last window
+    Timestamp window_start_ = -1;                 // first update after the last still period
 };
 
 // What would be sent for this frame (no MAVLink here). The covariance is the filter's, unchanged.

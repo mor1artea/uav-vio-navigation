@@ -7,7 +7,9 @@
 //     passed with a valid position and no change of state, a NaN or non-positive one forces LOST;
 //   - low excitation flag (E1): set on a constant circle and a straight leg, not on S-turns, not below
 //     the speed limit;
-//   - IMU window: rate and largest gap.
+//   - IMU window: rate and largest gap;
+//   - caps: no landmark and almost no tracks used for 1 s, or an old landmark, hold the state at
+//     DEGRADED without making it LOST; not while still, not before 1 s of updates.
 
 #include "vio/quality.h"
 
@@ -203,6 +205,38 @@ void test_imu_window() {
           end.max_gap_ms);
 }
 
+void test_cap_few_tracks() {
+    vio::QualityConfig cfg;
+    vio::QualityMonitor m(cfg);
+    vio::Timestamp t = 0;
+    auto few = [&](bool still) {
+        vio::FrameSignals f = good_frame(t += kFrame);  // passes every check
+        f.msckf_used = f.msckf_rejected = 0;            // but no track used, no landmark
+        f.still = still;
+        return m.update(f);
+    };
+    vio::QualityResult r;
+    for (int i = 0; i < 3; ++i) r = few(false);  // 0.9 s: the window is not full yet
+    const bool early_free = r.caps == 0;
+    for (int i = 0; i < 10; ++i) r = few(true);  // standing still: off
+    const bool still_free = r.caps == 0 && r.state == QualityState::GOOD;
+    for (int i = 0; i < 5; ++i) r = few(false);  // 1.2 s of updates after the still period
+    check(early_free && still_free && r.caps == vio::CAP_FEW_TRACKS && r.state == QualityState::DEGRADED &&
+              r.score >= cfg.score_floor,
+          "no landmark, no tracks for 1 s: DEGRADED (not before 1 s, not while still)");
+    for (int i = 0; i < 20; ++i) r = few(false);
+    check(r.state == QualityState::DEGRADED, "10 s more of it: still DEGRADED, not LOST");
+    vio::FrameSignals lm = good_frame(t += kFrame);
+    lm.msckf_used = 0;
+    lm.landmarks = 4;
+    int n = 1;
+    while (m.update(lm).state != QualityState::GOOD && n < 20) {
+        lm.t = t += kFrame;
+        ++n;
+    }
+    check(n == 5, "with landmarks in the state: GOOD again after 5 frames", n);
+}
+
 }  // namespace
 
 int main() {
@@ -212,6 +246,7 @@ int main() {
     test_output();
     test_excitation();
     test_imu_window();
+    test_cap_few_tracks();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
