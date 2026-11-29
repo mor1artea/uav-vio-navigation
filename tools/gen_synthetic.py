@@ -28,6 +28,8 @@ Scenarios:
   figure8  closed figure-eight at constant height with speed changes (default)
   hover    hover with small wobbles, for the hover drift metric
   approach_hover  straight flight, smooth stop, hover (--duration s): landmarks and hover drift
+  hover_depart  approach_hover, then accelerate north to --speed and fly away for 60 s with S-turns of
+           30 m every --manoeuvre-period s: what a long hover leaves for the flight after it
   liftoff  on the ground with motors off (--still-time, default 0), then running on the ground
            (--ground-time), vertical climb to --height, straight flight north at --speed for
            --duration s. See below.
@@ -158,6 +160,37 @@ def approach_hover_duration(args):
     return APPROACH_CRUISE_S + APPROACH_STOP_S + args.duration
 
 
+DEPART_ACCEL_S, DEPART_FLIGHT_S = 4.0, 60.0
+
+
+def hover_depart(t, args):
+    """approach_hover, then after the hover (--duration s) accelerate north to --speed over 4 s and fly
+    away for 60 s with S-turns of 30 m every --manoeuvre-period s (turns keep the speed observable)."""
+    p, v, a, yaw = approach_hover(t, args)
+    t_d = approach_hover_duration(args)
+    x, vx, ax = velocity_step(t, t_d, DEPART_ACCEL_S, args.speed)
+    k = 2 * math.pi / args.manoeuvre_period
+
+    def side(tt):  # S-turns, faded in over the acceleration so the motion stays smooth
+        tau = np.clip(tt - t_d, 0.0, None)
+        r = np.clip(tau / DEPART_ACCEL_S, 0.0, 1.0)
+        return 30.0 * np.sin(k * tau) * (10 * r ** 3 - 15 * r ** 4 + 6 * r ** 5)
+
+    h = 1e-3
+    y0, ym, yp = side(t), side(t - h), side(t + h)
+    p[:, 0] += x
+    v[:, 0] += vx
+    a[:, 0] += ax
+    p[:, 1] += y0
+    v[:, 1] += (yp - ym) / (2 * h)
+    a[:, 1] += (yp - 2 * y0 + ym) / (h * h)
+    return p, v, a, yaw
+
+
+def hover_depart_duration(args):
+    return approach_hover_duration(args) + DEPART_FLIGHT_S
+
+
 def velocity_step(t, t0, T, dv):
     """Velocity change by dv between t0 and t0 + T (quintic smoothstep): position, velocity and
     acceleration it adds."""
@@ -248,7 +281,7 @@ def loop(t, args):
 
 
 SCENARIOS = {"figure8": figure8, "hover": hover, "approach_hover": approach_hover, "liftoff": liftoff,
-             "line": line, "loop": loop}
+             "line": line, "loop": loop, "hover_depart": hover_depart}
 
 
 # ---------------------------------------------------------------- rotations
@@ -480,7 +513,7 @@ def main():
     td_ns = round(args.td * 1e6)
     traj = SCENARIOS[args.scenario]
     duration = {"figure8": figure8_duration, "approach_hover": approach_hover_duration,
-                "liftoff": liftoff_duration}.get(args.scenario, lambda a: a.duration)(args)
+                "liftoff": liftoff_duration, "hover_depart": hover_depart_duration}.get(args.scenario, lambda a: a.duration)(args)
     t0_ns = 1_000_000_000  # start at 1 s, not 0
 
     # IMU and ground truth at the IMU rate.
