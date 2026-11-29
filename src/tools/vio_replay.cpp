@@ -16,12 +16,14 @@
 // quality monitor (vio/quality.h) adds its columns at the end; the columns before them do not change:
 //   q_state 0 GOOD / 1 DEGRADED / 2 LOST, q_score (-1 in LOST), q_fails (QualityFail bits: 1 features,
 //   2 grid cells, 4 forward-backward rate, 8 inlier ratio, 16 joint gate, 32 IMU rate, 64 IMU gap,
-//   128 td change, 256 speed), q_sigma_v (m/s, the velocity covariance in its worst direction), q_features,
+//   128 td change, 256 speed, 512 frozen image, 1024 visual lock-out), q_sigma_v (m/s, the velocity
+//   covariance in its worst direction), q_features,
 //   q_cells, q_pos_valid and q_vel_valid (what would be sent), q_poserr463 (posErr of ArduPilot
 //   4.6.3 from our position variances, before its clamps), e1_flag, e1_a_lat (m/s^2, NaN below the
 //   speed limit), e1_range (NaN until the window is full), img_brightness, img_blur (NaN without
 //   images), q_caps (QualityCap bits: 1 few tracks and no landmark, 2 old landmarks; they hold the
-//   state at DEGRADED).
+//   state at DEGRADED; 4 velocity not observed), q_var_growth (growth rate of q_sigma_v^2 over the last
+//   quality.velocity_observed.window_s in units of accel_noise_density^2, NaN until the window is full).
 // With --inject (vio/inject.h) one more column at the very end: fault, the bits (1 << kind) of the
 // faults active at the frame's camera time (1 blackout, 2 frozen, 4 outliers, 8 imu_gap, 16 td_step).
 
@@ -44,6 +46,7 @@
 #include <cstdio>
 #include <fstream>
 #include <random>
+#include <set>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -79,7 +82,7 @@ std::string vio_header(bool quality, bool fault_column) {
     return h + ",static,n_msckf,n_landmarks,n_rejected,n_no_geometry,n_landmark_rejected,update_rejected,"
                "ms_track,ms_propagate,ms_update" +
            (quality ? std::string(",q_state,q_score,q_fails,q_sigma_v,q_features,q_cells,q_pos_valid,"
-                                  "q_vel_valid,q_poserr463,e1_flag,e1_a_lat,e1_range,img_brightness,img_blur,q_caps")
+                                  "q_vel_valid,q_poserr463,e1_flag,e1_a_lat,e1_range,img_brightness,img_blur,q_caps,q_var_growth")
                     : std::string()) +
            (fault_column ? ",fault" : "") + "\n";
 }
@@ -129,10 +132,10 @@ struct QualityNumbers {
 
 void write_quality(std::ofstream& out, const QualityNumbers& n) {
     char buf[256];
-    std::snprintf(buf, sizeof(buf), ",%d,%d,%u,%.4f,%d,%d,%d,%d,%.4f,%d,%.4f,%.4f,%.2f,%.2f,%u",
+    std::snprintf(buf, sizeof(buf), ",%d,%d,%u,%.4f,%d,%d,%d,%d,%.4f,%d,%.4f,%.4f,%.2f,%.2f,%u,%.4f",
                   static_cast<int>(n.q.state), n.q.score, n.q.fails, n.q.sigma_v, n.features, n.cells,
                   n.out.position_valid ? 1 : 0, n.out.velocity_valid ? 1 : 0, n.poserr, n.e1.flag ? 1 : 0,
-                  n.e1.a_lat, n.e1.range, n.brightness, n.blur, n.q.caps);
+                  n.e1.a_lat, n.e1.range, n.brightness, n.blur, n.q.caps, n.q.vel_var_growth);
     out << buf;
 }
 
@@ -226,6 +229,7 @@ int main(int argc, char** argv) {
         msckf_cfg = vio::msckf_config(cfg);
         tracker_cfg = vio::tracker_config(cfg);
         quality_cfg = vio::quality_config(cfg);
+        quality_cfg.accel_noise_density = filter_cfg.imu.accel_noise_density;
         if (cfg["quality"] && cfg["quality"]["enabled"]) quality_on = cfg["quality"]["enabled"].as<bool>();
         const YAML::Node imu_cfg = cfg["imu"];
         if (imu_cfg && imu_cfg["accel_delay_compensation"] && imu_cfg["accel_delay_compensation"].as<bool>())
@@ -390,6 +394,12 @@ int main(int argc, char** argv) {
         // approach to a hover enough parallax.
         if (frame_index++ % update_stride != 0) return;
         const double motion = vio::median_feature_motion(prev_frame, f);  // -1: no features in common
+        int common = 0;
+        if (quality_on) {
+            std::set<int64_t> before;
+            for (const auto& o : prev_frame.features) before.insert(o.id);
+            for (const auto& o : f.features) common += static_cast<int>(before.count(o.id));
+        }
         prev_frame = f;
         // FC landed flag: the newest message at or before this time says "on the ground" and is at
         // most max_flag_age_s old. The flag can clear after the liftoff (AltHold, a fast throttle
@@ -453,6 +463,9 @@ int main(int argc, char** argv) {
             sig.td_change_ms = t_prev_update >= 0 ? (filter.td() - td_prev_update) * 1e3 : 0;
             sig.speed = s.v.norm();
             sig.C_vel = C.block<3, 3>(6, 6);
+            sig.image_motion_px = motion;
+            sig.common_features = common;
+            sig.landmark_used = ms.landmark_used;
             sig.landmarks = static_cast<int>(filter.landmarks().size());
             sig.still = k.zupt != 0;
             for (const auto& l : filter.landmarks())

@@ -7,6 +7,12 @@ we got here is in git and in `docs/DESIGN.md` section 11; this file is only the 
 the other documents mean the owner. Folders named `~/datasets/analysis/...` in the documents are on
 the owner's machine, not in the repo.
 
+Audit of 2026-11-29 (branch `claude/project-thread-4p48go`): `docs/FULL_VIO_CODE_AUDIT_AND_FIX_REPORT.md`
+lists the bugs fixed (NaN through the chi2 gate, repeated camera frames, NaN in session files) and the
+three new monitor checks (velocity not observed, frozen image, visual lock-out);
+`docs/LINUX_END_TO_END_VALIDATION_CHECKLIST.md` is the next step on the Linux simulation machine. The
+numbers in section 3 below are from before the audit; the estimator output did not change.
+
 ## 1. What we have
 
 All offline, on a Linux PC. Nothing runs on the drone or the Pi, nothing has been flown.
@@ -98,6 +104,8 @@ SITL sessions are marked as FC-filtered (DESIGN.md 11 "Piece 3"), a more dynamic
 | `filter.mag_heading.enabled` | off | config key only, no code |
 | `filter.baro.enabled` | on | weak height update; a baro error that follows the speed leaks into the scale |
 | `quality.enabled` | on | passive: adds columns to the replay output, changes nothing else |
+| `quality.velocity_observed` | 60 s, 0.2 | DEGRADED while the velocity variance grows like dead reckoning (straight legs, constant turns); placeholder limits |
+| `quality.frozen_motion_max_px`, `quality.visual_rejected` | 0.001 px; 1 s, 10 tracks | failed frames for frozen images and for a filter that rejects every track (LOST after 2 s of them) |
 | `imu.accel_delay_compensation` | on | acts only on sessions marked `fc_filtered: true`; not reviewed |
 | `imu.td_estimate_online` | on | see td above |
 

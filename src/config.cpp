@@ -152,6 +152,11 @@ QualityConfig quality_config(const YAML::Node& c) {
     q.few_tracks_window_s = get(c, "quality.few_tracks.window_s", q.few_tracks_window_s);
     q.few_tracks_min = get(c, "quality.few_tracks.min_tracks", q.few_tracks_min);
     q.old_landmark_age_s = get(c, "quality.old_landmark_age_s", q.old_landmark_age_s);
+    q.frozen_motion_max_px = get(c, "quality.frozen_motion_max_px", q.frozen_motion_max_px);
+    q.visual_rejected_s = get(c, "quality.visual_rejected.duration_s", q.visual_rejected_s);
+    q.visual_rejected_min = get(c, "quality.visual_rejected.min_tracks", q.visual_rejected_min);
+    q.vel_obs_window_s = get(c, "quality.velocity_observed.window_s", q.vel_obs_window_s);
+    q.vel_obs_growth_min = get(c, "quality.velocity_observed.min_growth", q.vel_obs_growth_min);
     q.excitation_window_s = get(c, "quality.excitation.window_s", q.excitation_window_s);
     q.excitation_min_range = get(c, "quality.excitation.min_lateral_accel_range", q.excitation_min_range);
     q.excitation_min_speed = get(c, "quality.excitation.min_speed_m_s", q.excitation_min_speed);

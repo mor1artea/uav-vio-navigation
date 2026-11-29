@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -229,6 +230,7 @@ void test_cap_few_tracks() {
     vio::FrameSignals lm = good_frame(t += kFrame);
     lm.msckf_used = 0;
     lm.landmarks = 4;
+    lm.landmark_used = 4;  // the landmarks are what the visual update uses now
     int n = 1;
     while (m.update(lm).state != QualityState::GOOD && n < 20) {
         lm.t = t += kFrame;
@@ -258,6 +260,83 @@ void test_cap_old_landmarks() {
           "oldest landmark 61 s with a 60 s limit: DEGRADED (59 s: GOOD)");
 }
 
+void test_cap_velocity_unobserved() {
+    // sigma_v^2 growing at 0.6 x accel_noise_density^2 per s (the synthetic 5 km leg at constant speed
+    // grows at about that rate) against one that stays bounded with some wobble (figure eight).
+    vio::QualityConfig cfg;  // window 60 s, limit 0.2, density 0.04
+    const double q = cfg.accel_noise_density * cfg.accel_noise_density;
+    auto run = [&](auto var_at, double seconds, int still_at = -1) {
+        vio::QualityMonitor m(cfg);
+        vio::QualityResult r;
+        double first_cap = -1;
+        const int n = static_cast<int>(seconds / 0.3);
+        for (int i = 1; i <= n; ++i) {
+            const double t = 0.3 * i;
+            vio::FrameSignals f = good_frame(i * kFrame, std::sqrt(var_at(t)));
+            f.still = i == still_at;
+            r = m.update(f);
+            if (first_cap < 0 && (r.caps & vio::CAP_VEL_UNOBSERVED)) first_cap = t;
+        }
+        return std::make_pair(r, first_cap);
+    };
+    const auto [grow, t_grow] = run([&](double t) { return 0.08 + 0.6 * q * t; }, 120);
+    check(t_grow >= 59.9 && t_grow < 61 && (grow.caps & vio::CAP_VEL_UNOBSERVED) &&
+              grow.state == QualityState::DEGRADED && std::abs(grow.vel_var_growth - 0.6) < 0.01,
+          "velocity variance growing like dead reckoning for 60 s: DEGRADED", t_grow);
+    const auto [flat, t_flat] = run([&](double t) { return 0.08 + 0.01 * std::sin(0.5 * t); }, 300);
+    check(t_flat < 0 && flat.state == QualityState::GOOD, "bounded velocity variance: no cap in 300 s", t_flat);
+    const auto [reset, t_reset] = run([&](double t) { return 0.08 + 0.6 * q * t; }, 100, 200);  // still at 60 s
+    check(t_reset < 0 && reset.state == QualityState::GOOD, "a still frame restarts the 60 s window", t_reset);
+}
+
+void test_frozen_and_lockout() {
+    vio::QualityConfig cfg;
+    {
+        vio::QualityMonitor m(cfg);
+        vio::QualityResult r;
+        vio::Timestamp t = 0;
+        for (int i = 0; i < 6; ++i) {
+            vio::FrameSignals f = good_frame(t += kFrame);
+            f.image_motion_px = 12.0;
+            f.common_features = 60;
+            r = m.update(f);
+        }
+        const bool moving_good = r.state == QualityState::GOOD && r.fails == 0;
+        vio::FrameSignals f = good_frame(t += kFrame);
+        f.image_motion_px = 0.0;  // the same pixels again
+        f.common_features = 60;
+        r = m.update(f);
+        check(moving_good && (r.fails & vio::FAIL_FROZEN) && r.state == QualityState::DEGRADED,
+              "frozen image (features did not move at all): failed frame", r.fails);
+        f.t = t += kFrame;
+        f.image_motion_px = 0.05;  // hover: sub-pixel motion is still a live image
+        r = m.update(f);
+        check(!(r.fails & vio::FAIL_FROZEN), "0.05 px motion (hover): not frozen", r.fails);
+    }
+    {
+        // Every tested track rejected, update after update (the state drifted away from the images).
+        vio::QualityMonitor m(cfg);
+        vio::QualityResult r;
+        vio::Timestamp t = 0;
+        for (int i = 0; i < 6; ++i) r = m.update(good_frame(t += kFrame));
+        const bool start_good = r.state == QualityState::GOOD;
+        double t_fail = -1, t_lost = -1;
+        for (int i = 1; i <= 20; ++i) {
+            vio::FrameSignals f = good_frame(t += kFrame);
+            f.msckf_used = 0;
+            f.msckf_rejected = i % 3 == 0 ? 0 : 4;  // fewer than min_tracks_for_ratio: no inlier check
+            r = m.update(f);
+            if (t_fail < 0 && (r.fails & vio::FAIL_VISUAL_REJECTED)) t_fail = 0.3 * i;
+            if (t_lost < 0 && r.state == QualityState::LOST) t_lost = 0.3 * i;
+        }
+        check(start_good && t_fail > 0.9 && t_fail < 1.6 && t_lost > 2.9 && t_lost < 3.6,
+              "every track rejected: failed after 1 s, LOST about 2 s later", t_lost);
+        vio::FrameSignals f = good_frame(t += kFrame);
+        r = m.update(f);
+        check(!(r.fails & vio::FAIL_VISUAL_REJECTED), "one accepted update ends the lock-out", r.fails);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -269,6 +348,8 @@ int main() {
     test_imu_window();
     test_cap_few_tracks();
     test_cap_old_landmarks();
+    test_cap_velocity_unobserved();
+    test_frozen_and_lockout();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

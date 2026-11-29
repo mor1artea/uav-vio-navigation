@@ -3,6 +3,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -27,7 +28,18 @@ std::vector<std::vector<double>> read_csv(const fs::path& file, size_t min_cols)
         std::vector<double> row;
         std::stringstream ss(line);
         std::string cell;
-        while (std::getline(ss, cell, ',')) row.push_back(std::stod(cell));
+        while (std::getline(ss, cell, ',')) {
+            double x = 0;
+            try {
+                x = std::stod(cell);
+            } catch (const std::exception&) {
+                throw std::runtime_error(file.string() + ":" + std::to_string(line_no) + ": not a number: " + cell);
+            }
+            // NaN or inf from a broken recorder would pass silently into the filter.
+            if (!std::isfinite(x))
+                throw std::runtime_error(file.string() + ":" + std::to_string(line_no) + ": not a finite number: " + cell);
+            row.push_back(x);
+        }
         if (row.size() < min_cols) {
             throw std::runtime_error(file.string() + ":" + std::to_string(line_no) +
                                      ": expected at least " + std::to_string(min_cols) + " columns");
@@ -196,6 +208,11 @@ Session load_session(const std::string& path, const std::string& features_file) 
         !std::is_sorted(s.frames.begin(), s.frames.end(), by_time)) {
         throw std::runtime_error(path + ": time stamps are not sorted");
     }
+    // Two camera frames with the same time stamp would become two clones of the same pose, and the
+    // features seen there would count twice.
+    for (size_t k = 1; k < s.frames.size(); ++k)
+        if (s.frames[k].t == s.frames[k - 1].t)
+            throw std::runtime_error(path + ": camera time stamp " + std::to_string(s.frames[k].t) + " repeated");
     if (s.imu.empty() || s.frames.empty()) throw std::runtime_error(path + ": no IMU or camera data");
     return s;
 }

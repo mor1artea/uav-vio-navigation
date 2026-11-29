@@ -483,18 +483,35 @@ bool Filter::update(const Eigen::MatrixXd& H, const Eigen::VectorXd& r, const Ei
                     bool gate) {
     apply_propagation();
     const auto t0 = std::chrono::steady_clock::now();
+    // A non-finite residual, Jacobian or noise is never applied, gated or not: it would put NaN into
+    // the state and the covariance for good. (A NaN chi2 value used to pass the gate below, because
+    // NaN > limit is false.)
+    if (!r.allFinite() || !H.allFinite() || !R.allFinite()) {
+        ms_update_ += ms_since(t0);
+        return false;
+    }
     const Eigen::MatrixXd HP = H * P_;
     const Eigen::MatrixXd S = HP * H.transpose() + R;
     const Eigen::LDLT<Eigen::MatrixXd> S_ldlt(S);
+    if (S_ldlt.info() != Eigen::Success) {
+        ms_update_ += ms_since(t0);
+        return false;
+    }
     if (gate) {
         const double chi2 = r.dot(S_ldlt.solve(r));
-        if (chi2 > chi2_quantile(cfg_.chi2_probability, static_cast<int>(r.size()))) {
+        // Written so that a NaN chi2 counts as a failure.
+        if (!(chi2 <= chi2_quantile(cfg_.chi2_probability, static_cast<int>(r.size())))) {
             ms_update_ += ms_since(t0);
             return false;
         }
     }
     const Eigen::MatrixXd K = S_ldlt.solve(HP).transpose();  // P H^T S^-1, P symmetric
-    correct(K * r);
+    const Eigen::VectorXd dx = K * r;
+    if (!dx.allFinite()) {
+        ms_update_ += ms_since(t0);
+        return false;
+    }
+    correct(dx);
     P_ -= K * HP;
     P_ = 0.5 * (P_ + P_.transpose()).eval();
     ms_update_ += ms_since(t0);

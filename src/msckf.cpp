@@ -283,7 +283,8 @@ void Msckf::update_landmarks(Filter& filter, Timestamp t,
         Hj.middleCols<3>(Filter::TH) = -Hf * skew(L[j].p);
         const Eigen::Vector2d rj = it->second - uv_hat;
         const Eigen::Matrix2d S = Hj * P * Hj.transpose() + var * Eigen::Matrix2d::Identity();
-        if (rj.dot(S.ldlt().solve(rj)) > chi2_quantile(cfg_.chi2_probability, 2)) {
+        // Comparisons written so that a NaN (non-finite pixel or state) counts as a failure.
+        if (!(rj.dot(S.ldlt().solve(rj)) <= chi2_quantile(cfg_.chi2_probability, 2))) {
             ++st.landmark_rejected;
             if (++chi2_fails_[L[j].id] >= 2) {  // drift guard: two failures in a row
                 drop.push_back(j);
@@ -296,8 +297,9 @@ void Msckf::update_landmarks(Filter& filter, Timestamp t,
         r.segment<2>(rows) = rj;
         rows += 2;
     }
-    if (rows > 0)
-        filter.update(H.topRows(rows), r.head(rows), var * Eigen::MatrixXd::Identity(rows, rows), false);
+    if (rows > 0 &&
+        filter.update(H.topRows(rows), r.head(rows), var * Eigen::MatrixXd::Identity(rows, rows), false))
+        st.landmark_used = rows / 2;
     for (auto j = drop.rbegin(); j != drop.rend(); ++j) {
         chi2_fails_.erase(L[*j].id);
         landmark_ray_.erase(L[*j].id);
@@ -330,7 +332,7 @@ bool Msckf::init_landmark(Filter& filter, int64_t id, Timestamp t, const Track& 
     const Eigen::MatrixXd Ho = QtH.bottomRows(m2 - 3);
     const Eigen::VectorXd ro = Qtr.tail(m2 - 3);
     const Eigen::MatrixXd S = Ho * P * Ho.transpose() + var * Eigen::MatrixXd::Identity(m2 - 3, m2 - 3);
-    if (ro.dot(S.ldlt().solve(ro)) > chi2_quantile(cfg_.chi2_probability, m2 - 3)) {
+    if (!(ro.dot(S.ldlt().solve(ro)) <= chi2_quantile(cfg_.chi2_probability, m2 - 3))) {
         ++st.rejected;
         return false;
     }
@@ -378,7 +380,7 @@ bool Msckf::stacked_update(Filter& filter, const std::vector<std::pair<int64_t, 
         const Eigen::MatrixXd Ho = (qr.householderQ().adjoint() * Hx).bottomRows(m2 - 3);
         const Eigen::VectorXd ro = (qr.householderQ().adjoint() * r).tail(m2 - 3);
         const Eigen::MatrixXd S = Ho * P * Ho.transpose() + var * Eigen::MatrixXd::Identity(m2 - 3, m2 - 3);
-        if (!only && ro.dot(S.ldlt().solve(ro)) > chi2_quantile(cfg_.chi2_probability, m2 - 3)) {
+        if (!only && !(ro.dot(S.ldlt().solve(ro)) <= chi2_quantile(cfg_.chi2_probability, m2 - 3))) {
             if (st) ++st->rejected;
             continue;
         }
@@ -412,6 +414,15 @@ bool Msckf::stacked_update(Filter& filter, const std::vector<std::pair<int64_t, 
 MsckfStats Msckf::process(Filter& filter, const CameraFrame& frame, bool still,
                           const Eigen::Vector3d& gyro) {
     MsckfStats st;
+    // A frame that is not after the previous one (repeated delivery, clock step back) is ignored: it
+    // would add a second clone with the same key, and every observation in it would be counted twice.
+    if (have_frame_ && frame.t <= last_frame_t_) {
+        st.frame_ignored = true;
+        st.landmarks = static_cast<int>(filter.landmarks().size());
+        return st;
+    }
+    have_frame_ = true;
+    last_frame_t_ = frame.t;
     std::set<int64_t> seen;
     if (!still) {
         filter.augment_clone(frame.t, gyro);

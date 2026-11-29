@@ -7,7 +7,12 @@
 //     features in the frame, occupied grid cells, the tracker's forward-backward pass rate (only
 //     when the tracker runs), share of MSCKF tracks rejected by chi2 (only with enough tracks),
 //     the joint gate, IMU rate and largest IMU gap since the last update frame, td change since the
-//     last update frame, speed. A frame is good when every check passes.
+//     last update frame, speed, frozen image (the features did not move at all since the last update
+//     frame: a repeated camera buffer; a real image always has some sub-pixel noise), and visual
+//     lock-out (no MSCKF track and no landmark accepted for visual_rejected_s while at least
+//     visual_rejected_min tracks were tested and rejected: the image and the filter disagree, and an
+//     EKF whose state drifted away from the images never accepts them again; HANDOFF.md section 2
+//     item 2, the "report LOST" baseline D3). A frame is good when every check passes.
 //   - velocity sigma: the square root of the largest eigenvalue of the velocity covariance (vz
 //     included), so the worst direction counts.
 //   - state: DEGRADED when the frame is not good or the velocity sigma is above vel_sigma_degraded
@@ -25,6 +30,14 @@
 //     much time of updates has been collected). Old landmarks: the oldest landmark in the state is
 //     older than old_landmark_age_s; once those landmarks are gone the flag clears, although the
 //     drift they let in stays in the position (DESIGN.md section 11, long hover).
+//     Velocity not observed (CAP_VEL_UNOBSERVED, docs/FULL_VIO_CODE_AUDIT_AND_FIX_REPORT.md): the
+//     velocity variance in its worst direction (sigma_v^2) grew over the last vel_obs_window_s at
+//     more than vel_obs_growth_min times accel_noise_density^2 (the rate at which the accelerometer
+//     noise alone makes it grow). A velocity the updates measure keeps a bounded variance; one they
+//     do not measure grows like dead reckoning. That is what happens on straight legs and constant
+//     turns (no change of acceleration, so no scale): there the error grows far faster than the
+//     covariance says (synthetic 5 km leg: 6 m/s error at sigma 0.7 m/s), so the growth of the
+//     covariance is the signal, not its size. Not a failed frame: it caps the state at DEGRADED.
 //
 // Score (DESIGN.md section 11): with m_v = clamp(1 - sigma_v / vel_sigma_degraded) and
 // m_l = clamp(1 - sigma_v / vel_sigma_lost), c = share of the applicable checks that pass, f = the
@@ -44,6 +57,7 @@
 #include <Eigen/Core>
 
 #include <deque>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -60,12 +74,19 @@ struct QualityConfig {
     double imu_gap_max_ms = 20;
     double td_change_max_ms = 10;
     double max_speed = 25;
+    double frozen_motion_max_px = 1e-3;  // median feature motion at or below this: frozen image
+    int frozen_min_features = 10;        // features in common needed to judge it
+    double visual_rejected_s = 1.0;      // visual lock-out, see above; <= 0: off
+    int visual_rejected_min = 10;
     double vel_sigma_degraded = 0.9;  // output.velocity_nan_sigma_factor * output.viso_vel_m_nse
     double vel_sigma_lost = 2.0;
     int good_frames_to_recover = 5;
     double few_tracks_window_s = 1.0;  // caps, see above
     int few_tracks_min = 3;
     double old_landmark_age_s = 60.0;
+    double vel_obs_window_s = 60.0;   // CAP_VEL_UNOBSERVED, see above; window <= 0: off
+    double vel_obs_growth_min = 0.2;
+    double accel_noise_density = 0.04;  // m/s^2/sqrt(Hz), the filter's (set from the IMU config)
     int score_floor = 10;              // output.viso_qual_min: lowest DEGRADED score
     int grid_cols = 8, grid_rows = 6;  // tracker.grid, for counting occupied cells
     // E1, low excitation (log only)
@@ -86,6 +107,11 @@ struct FrameSignals {
     double imu_rate_hz = -1, imu_gap_ms = -1;
     double td_change_ms = 0;
     double speed = 0;
+    // Median feature motion since the last update frame and the number of features in common
+    // (motion < 0: not known, the frozen check is then not applied).
+    double image_motion_px = -1;
+    int common_features = 0;
+    int landmark_used = 0;              // landmark observations accepted in this update
     Eigen::Matrix3d C_vel = Eigen::Matrix3d::Zero();
     int landmarks = 0;                  // in the state after this update
     bool still = false;                 // zero-velocity update this frame (the drone stands)
@@ -98,10 +124,11 @@ enum class QualityState { GOOD = 0, DEGRADED = 1, LOST = 2 };
 enum QualityFail : unsigned {
     FAIL_FEATURES = 1, FAIL_CELLS = 2, FAIL_TRACKED = 4, FAIL_INLIERS = 8, FAIL_JOINT_GATE = 16,
     FAIL_IMU_RATE = 32, FAIL_IMU_GAP = 64, FAIL_TD_CHANGE = 128, FAIL_SPEED = 256,
+    FAIL_FROZEN = 512, FAIL_VISUAL_REJECTED = 1024,
 };
 
 // Bits of QualityResult::caps: conditions that hold the state at DEGRADED.
-enum QualityCap : unsigned { CAP_FEW_TRACKS = 1, CAP_OLD_LANDMARKS = 2 };
+enum QualityCap : unsigned { CAP_FEW_TRACKS = 1, CAP_OLD_LANDMARKS = 2, CAP_VEL_UNOBSERVED = 4 };
 
 struct QualityResult {
     QualityState state = QualityState::DEGRADED;
@@ -109,6 +136,9 @@ struct QualityResult {
     unsigned fails = 0;     // QualityFail bits of this frame
     unsigned caps = 0;      // QualityCap bits of this frame
     double sigma_v = 0;     // m/s
+    // Growth rate of sigma_v^2 over the last vel_obs_window_s, in units of accel_noise_density^2
+    // (CAP_VEL_UNOBSERVED). NaN until the window is full.
+    double vel_var_growth = std::numeric_limits<double>::quiet_NaN();
 };
 
 class QualityMonitor {
@@ -122,6 +152,9 @@ public:
     }
 
 private:
+    // CAP_VEL_UNOBSERVED (see above); growth: QualityResult::vel_var_growth.
+    bool velocity_unobserved(Timestamp t, double sigma_v, bool still, double& growth);
+
     QualityConfig cfg_;
     QualityState state_ = QualityState::DEGRADED;
     bool started_ = false;
@@ -130,6 +163,10 @@ private:
     int clean_in_row_ = 0;  // the same, and no cap
     std::deque<std::pair<Timestamp, int>> used_;  // MSCKF tracks used per update, last window
     Timestamp window_start_ = -1;                 // first update after the last still period
+    Timestamp reject_since_ = -1;  // first frame with a rejection since the last accepted visual update
+    int rejected_run_ = 0;         // tracks rejected since then
+    std::deque<std::pair<Timestamp, double>> var_v_;  // sigma_v^2 per update frame, last window
+    Timestamp var_since_ = -1;  // start of the current run (a still period or a NaN restarts it)
 };
 
 // What would be sent for this frame (no MAVLink here). The covariance is the filter's, unchanged.

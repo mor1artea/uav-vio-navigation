@@ -178,10 +178,17 @@ quality:
   max_speed_m_s: 25.0            # anything faster is treated as a filter error
   lost_velocity_sigma_m_s: 2.0   # LOST above this; DEGRADED above output.velocity_nan_sigma_factor x viso_vel_m_nse
   good_frames_to_recover: 5      # good update frames in a row before GOOD again
+  frozen_motion_max_px: 0.001    # features did not move at all since the last update frame: frozen image
+  visual_rejected:               # visual lock-out: no track or landmark accepted for duration_s while at
+    duration_s: 1.0              # least min_tracks tracks were rejected: a failed frame (2 s of them: LOST)
+    min_tracks: 10
   few_tracks:                    # DEGRADED (not LOST) while there is no landmark and fewer than min_tracks
     window_s: 1.0                # MSCKF tracks were used in the updates of the last window_s (quality.h)
     min_tracks: 3
   old_landmark_age_s: 60.0       # DEGRADED while the oldest landmark in the state is older than this
+  velocity_observed:             # DEGRADED while the updates do not measure the velocity (quality.h): the
+    window_s: 60.0               # velocity variance (worst direction) grew over this window faster than
+    min_growth: 0.2              # min_growth x accel_noise_density^2 per s. window_s 0: off
   excitation:                    # E1, low excitation: logged only, changes nothing
     window_s: 10.0
     min_lateral_accel_range: 1.0 # m/s^2: flag when the sideways acceleration varied less than this

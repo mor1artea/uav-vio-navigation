@@ -112,7 +112,9 @@ struct MsckfStats {
     int new_landmarks = 0;
     int landmarks = 0;      // in the state after this frame
     int landmark_rejected = 0;  // landmark updates that failed the chi2 test
+    int landmark_used = 0;      // landmark observations in the update
     bool update_rejected = false;  // the stacked MSCKF update failed its chi2 test as a whole
+    bool frame_ignored = false;    // the frame was not after the previous one: nothing was done
 };
 
 // Clone pose to take the Jacobians at, by clone key (midpoint linearization).
@@ -163,6 +165,8 @@ private:
     std::map<int64_t, int> chi2_fails_;  // landmark id -> failures in a row
     std::map<int64_t, int> age_;         // frames each feature has been seen
     std::map<int64_t, Eigen::Vector3d> landmark_ray_;  // track_drift: viewing direction at the last update
+    bool have_frame_ = false;
+    Timestamp last_frame_t_ = 0;  // time stamp of the last frame processed
 };
 
 }  // namespace vio

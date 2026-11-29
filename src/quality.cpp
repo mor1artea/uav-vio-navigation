@@ -27,6 +27,26 @@ double poserr_463(const Eigen::Matrix3d& C_pos) {
     return std::cbrt(C_pos(0, 0) * C_pos(0, 0) + C_pos(1, 1) * C_pos(1, 1) + C_pos(2, 2) * C_pos(2, 2));
 }
 
+bool QualityMonitor::velocity_unobserved(Timestamp t, double sigma_v, bool still, double& growth) {
+    growth = kNaN;
+    // While still the zero-velocity updates measure the velocity; a NaN sigma is handled as LOST.
+    if (cfg_.vel_obs_window_s <= 0 || still || !std::isfinite(sigma_v)) {
+        var_v_.clear();
+        var_since_ = -1;
+        return false;
+    }
+    if (var_since_ < 0) var_since_ = t;
+    var_v_.emplace_back(t, sigma_v * sigma_v);
+    const auto window = static_cast<Timestamp>(cfg_.vel_obs_window_s * 1e9);
+    while (var_v_.size() > 1 && var_v_.front().first < t - window) var_v_.pop_front();
+    if (t - var_since_ < window || var_v_.size() < 2) return false;
+    const double dt = to_sec(t - var_v_.front().first);
+    const double q = cfg_.accel_noise_density * cfg_.accel_noise_density;
+    if (!(dt > 0) || !(q > 0)) return false;
+    growth = (var_v_.back().second - var_v_.front().second) / dt / q;
+    return growth > cfg_.vel_obs_growth_min;
+}
+
 QualityResult QualityMonitor::update(const FrameSignals& s) {
     QualityResult r;
     r.sigma_v = largest_sigma(s.C_vel);
@@ -48,6 +68,21 @@ QualityResult QualityMonitor::update(const FrameSignals& s) {
     check(s.imu_gap_ms >= 0, s.imu_gap_ms <= cfg_.imu_gap_max_ms, FAIL_IMU_GAP);
     check(true, std::abs(s.td_change_ms) <= cfg_.td_change_max_ms, FAIL_TD_CHANGE);
     check(true, s.speed <= cfg_.max_speed, FAIL_SPEED);
+    check(s.image_motion_px >= 0 && s.common_features >= cfg_.frozen_min_features,
+          s.image_motion_px > cfg_.frozen_motion_max_px, FAIL_FROZEN);
+    // Visual lock-out: a frame with an accepted visual update ends the run; frames that tested
+    // nothing (no tracks ended) neither end nor extend it.
+    if (s.msckf_used > 0 || s.landmark_used > 0) {
+        reject_since_ = -1;
+        rejected_run_ = 0;
+    } else if (s.msckf_rejected > 0) {
+        if (reject_since_ < 0) reject_since_ = s.t;
+        rejected_run_ += s.msckf_rejected;
+    }
+    const bool locked_out = cfg_.visual_rejected_s > 0 && reject_since_ >= 0 &&
+                            to_sec(s.t - reject_since_) >= cfg_.visual_rejected_s &&
+                            rejected_run_ >= cfg_.visual_rejected_min;
+    check(true, !locked_out, FAIL_VISUAL_REJECTED);
     const bool good = r.fails == 0;
 
     if (!started_) {
@@ -73,6 +108,7 @@ QualityResult QualityMonitor::update(const FrameSignals& s) {
         if (full && s.landmarks == 0 && used < cfg_.few_tracks_min) r.caps |= CAP_FEW_TRACKS;
     }
     if (s.oldest_landmark_age_s > cfg_.old_landmark_age_s) r.caps |= CAP_OLD_LANDMARKS;
+    if (velocity_unobserved(s.t, r.sigma_v, s.still, r.vel_var_growth)) r.caps |= CAP_VEL_UNOBSERVED;
 
     // Comparisons written so that a NaN sigma counts as too large.
     const bool good_v = good && r.sigma_v <= cfg_.vel_sigma_degraded;
