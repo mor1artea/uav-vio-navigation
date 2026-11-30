@@ -214,6 +214,13 @@ public:
     // Time spent since the last call, ms (for the per-frame numbers).
     double take_ms_propagate();
     double take_ms_update();
+    // Recovery after a visual lock-out (quality monitor FAIL_VISUAL_REJECTED; recovery D2 of the step
+    // 4 plan, off by default: filter.recovery). The velocity, both biases and td forget what they
+    // were believed to be: their rows and columns of the covariance are cleared and their variances
+    // set to sigma^2, and the attitude variance grows by sigma_att^2. The means stay. The images can
+    // then pass the chi2 tests again and pull the state back. Returns false if not initialized.
+    bool restart_uncertain(double sigma_v, double sigma_bg, double sigma_ba, double sigma_td, double sigma_att);
+
     // Back to a saved copy of this filter (midpoint linearization redoes an update from the prior).
     // The time counters are kept, so the time of the undone update still counts.
     void restore(const Filter& saved);

@@ -101,6 +101,9 @@ struct MsckfConfig {
     int feature_max_age = 12;         // update frames: tracker.max_track_age / filter.update_stride
     bool track_drift = false;         // drift-aware feature noise (see above), off by default
     bool midpoint_linearization = false;  // see above, off by default
+    // Iterated MSCKF update (filter.iterated_update.iterations; 1 = off, the default): Gauss-Newton
+    // relinearization of the stacked visual update at the updated clones, from the same prior.
+    int iterations = 1;
     double drift_q = 0;               // px^2 per deg of view change, per image axis
     double drift_sigma_max = 4.0;     // px
 };
@@ -150,7 +153,7 @@ private:
     // Returns false if the joint gate rejected the update.
     bool stacked_update(Filter& filter, const std::vector<std::pair<int64_t, Track>>& tracks,
                         const ClonePoses* lin, MsckfStats* st, std::set<int64_t>* passed = nullptr,
-                        const std::set<int64_t>* only = nullptr) const;
+                        const std::set<int64_t>* only = nullptr, const Filter* prior = nullptr) const;
     bool is_landmark(const Filter& filter, int64_t id) const;
     void update_landmarks(Filter& filter, Timestamp t, const std::map<int64_t, Eigen::Vector2d>& obs,
                           MsckfStats& st);

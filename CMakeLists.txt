@@ -29,6 +29,7 @@ add_library(vio_core
   src/msckf.cpp
   src/quality.cpp
   src/inject.cpp
+  src/mavlink_odometry.cpp
 )
 target_include_directories(vio_core PUBLIC include)
 target_link_libraries(vio_core PUBLIC Eigen3::Eigen yaml-cpp opencv_core opencv_imgproc opencv_video)
@@ -62,4 +63,10 @@ add_test(NAME inject COMMAND test_inject)
 add_executable(test_robustness tests/test_robustness.cpp)
 target_link_libraries(test_robustness PRIVATE vio_core)
 add_test(NAME robustness COMMAND test_robustness)
+add_executable(test_mavlink_odometry tests/test_mavlink_odometry.cpp)
+target_link_libraries(test_mavlink_odometry PRIVATE vio_core)
+add_test(NAME mavlink_odometry COMMAND test_mavlink_odometry)
+add_executable(test_iterated_recovery tests/test_iterated_recovery.cpp)
+target_link_libraries(test_iterated_recovery PRIVATE vio_core)
+add_test(NAME iterated_recovery COMMAND test_iterated_recovery)
 add_test(NAME metrics COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/test_metrics.py)

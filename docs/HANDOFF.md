@@ -11,7 +11,10 @@ Audit of 2026-11-29 (branch `claude/project-thread-4p48go`): `docs/FULL_VIO_CODE
 lists the bugs fixed (NaN through the chi2 gate, repeated camera frames, NaN in session files) and the
 three new monitor checks (velocity not observed, frozen image, visual lock-out);
 `docs/LINUX_END_TO_END_VALIDATION_CHECKLIST.md` is the next step on the Linux simulation machine. The
-numbers in section 3 below are from before the audit; the estimator output did not change.
+numbers in section 3 below are from before the audit; the estimator output did not change. Follow-up
+(report section 13): an iterated MSCKF update and a restart after a visual lock-out, both off by
+default with mixed results (owner decisions), and `vio_replay --odometry-out`, which writes the
+MAVLink ODOMETRY messages the module would send (offline, checked with pymavlink).
 
 ## 1. What we have
 

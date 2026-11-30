@@ -208,6 +208,18 @@ large error should not be GOOD (`08_quality_summary.txt` against `08_metrics.txt
 first VIO result on Gazebo images; nothing comparable exists yet. Times here are replay times on your
 CPU (images decoded from PNG), not Pi times and not live latency.
 
+The ODOMETRY messages the module would send for this recording (offline, a file; needs
+`pip install pymavlink` for the check):
+
+```
+build/vio_replay "$S" --mode vio --config config/vio.yaml --config config/replay_sim.yaml \
+    --out "$OUT/08_vio_odom.csv" --odometry-out "$OUT/08_odometry.bin" > "$OUT/08_odometry.log" 2>&1
+python3 tools/check_odometry.py "$OUT/08_odometry.bin" "$OUT/08_vio_odom.csv" | tee "$OUT/08_odometry_check.txt"
+```
+
+Expected: `ok`, one message per row. Why: the same bytes will go to the FC later; this shows they
+decode with the standard MAVLink library and match the estimate. Nothing is sent to SITL here.
+
 Live freshness and end-to-end latency cannot be measured: there is no live VIO process yet.
 
 ## 9. Fault replays on the same recording

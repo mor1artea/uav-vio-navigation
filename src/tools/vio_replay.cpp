@@ -32,6 +32,7 @@
 #include "vio/filter.h"
 #include "vio/frontend.h"
 #include "vio/inject.h"
+#include "vio/mavlink_odometry.h"
 #include "vio/msckf.h"
 #include "vio/quality.h"
 
@@ -61,7 +62,9 @@ void usage() {
                  "  --start     skip this many seconds from the first IMU sample (e.g. hand-carried part)\n"
                  "  --features  read feature tracks from this file instead of the session's images\n"
                  "  --inject    a fault, repeatable (vio/inject.h): blackout:T:D, frozen:T:D,\n"
-                 "              outliers:T:D:SHARE:PX, imu_gap:T:D, td_step:T:MS (T in s from the first IMU sample)\n";
+                 "              outliers:T:D:SHARE:PX, imu_gap:T:D, td_step:T:MS (T in s from the first IMU sample)\n"
+                 "  --odometry-out  also write MAVLink 2 ODOMETRY frames (vio mode), one per output row\n"
+                 "  --sysid     MAVLink system id for those frames (default 1)\n";
 }
 
 void write_row(std::ofstream& out, const vio::State& s) {
@@ -179,6 +182,8 @@ int main(int argc, char** argv) {
     std::vector<vio::Fault> faults;
     double start_offset = 0;  // seconds after the first IMU sample
     double max_duration = 0;  // 0 = whole session
+    std::string odometry_path;  // MAVLink 2 ODOMETRY frames, one per output row (vio mode)
+    int odometry_sysid = 1;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--mode" && i + 1 < argc) {
@@ -198,6 +203,10 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--start" && i + 1 < argc) {
             start_offset = std::stod(argv[++i]);
+        } else if (a == "--odometry-out" && i + 1 < argc) {
+            odometry_path = argv[++i];
+        } else if (a == "--sysid" && i + 1 < argc) {
+            odometry_sysid = std::stoi(argv[++i]);
         } else if (a == "--duration" && i + 1 < argc) {
             max_duration = std::stod(argv[++i]);
         } else {
@@ -222,6 +231,9 @@ int main(int argc, char** argv) {
     double accel_shift_s = 0;  // accel delay compensation, used for sessions with an FC-filtered IMU
     vio::QualityConfig quality_cfg;
     double rate_window_s = 0.03;
+    // Recovery after a visual lock-out (filter.recovery, off by default; Filter::restart_uncertain).
+    bool recovery_on = false;
+    double rec_v = 3.0, rec_bg = 0.01, rec_ba = 0.2, rec_td = 0.01, rec_att = 2.0 * M_PI / 180, rec_cooldown_s = 5.0, rec_after_s = 3.0;
     try {
         session = vio::load_session(session_path, features_file);
         const YAML::Node cfg = vio::load_config(config_files);
@@ -238,6 +250,16 @@ int main(int argc, char** argv) {
         if (cfg["imu"]["td_rate_window_ms"]) rate_window_s = cfg["imu"]["td_rate_window_ms"].as<double>() * 1e-3;
         if (cfg["filter"]["zupt"]["image_motion_max_px"])
             image_still_px = cfg["filter"]["zupt"]["image_motion_max_px"].as<double>();
+        if (const YAML::Node r = cfg["filter"]["recovery"]) {
+            recovery_on = r["enabled"].as<bool>(false);
+            rec_v = r["sigma_vel_m_s"].as<double>(rec_v);
+            rec_bg = r["sigma_bg_rad_s"].as<double>(rec_bg);
+            rec_ba = r["sigma_ba_m_s2"].as<double>(rec_ba);
+            rec_td = r["sigma_td_ms"].as<double>(rec_td * 1e3) * 1e-3;
+            rec_att = r["sigma_att_deg"].as<double>(rec_att * 180 / M_PI) * M_PI / 180;
+            rec_cooldown_s = r["cooldown_s"].as<double>(rec_cooldown_s);
+            rec_after_s = r["after_lockout_s"].as<double>(rec_after_s);
+        }
         if (cfg["filter"]["zupt"]["landed"] && cfg["filter"]["zupt"]["landed"]["max_flag_age_s"])
             max_flag_age_s = cfg["filter"]["zupt"]["landed"]["max_flag_age_s"].as<double>();
     } catch (const std::exception& e) {
@@ -295,6 +317,20 @@ int main(int argc, char** argv) {
                          : session.imu.back().t;
 
     std::ofstream out(out_path);
+    std::ofstream odom_out;
+    if (!odometry_path.empty()) {
+        if (mode != "vio") {
+            std::cerr << "error: --odometry-out needs --mode vio\n";
+            return 1;
+        }
+        odom_out.open(odometry_path, std::ios::binary);
+        if (!odom_out) {
+            std::cerr << "error: cannot write " << odometry_path << "\n";
+            return 1;
+        }
+    }
+    uint8_t odom_seq = 0;
+    size_t n_odom = 0;
     if (!out) {
         std::cerr << "error: cannot write " << out_path << "\n";
         return 1;
@@ -335,6 +371,8 @@ int main(int argc, char** argv) {
     unsigned frame_faults = 0;
     size_t n_shifts = 0;
     size_t n_late = 0;
+    vio::Timestamp t_last_recovery = -1, t_lockout = -1;
+    size_t n_recoveries = 0;
     long n_baro_seen = 0;  // baro samples up to here are used or skipped
     size_t n_baro = 0;     // baro updates applied  // frames reached when the filter was already past their time: must stay 0
     auto process_frame = [&](const vio::CameraFrame& frame, const vio::ImuSample* next) {
@@ -443,7 +481,12 @@ int main(int argc, char** argv) {
         ms_sum += k.ms_propagate + k.ms_update;
         const double td_sigma = std::sqrt(filter.covariance()(vio::Filter::TD, vio::Filter::TD));
         const Eigen::Matrix<double, 9, 9> C = filter.ordinary_covariance();
+        const Eigen::Matrix3d C_bg = filter.covariance().block<3, 3>(vio::Filter::BG, vio::Filter::BG);
         write_vio_row(out, filter.world_state(), filter.td(), td_sigma, filter.baro_bias(), C, k);
+        // Without the monitor: quality 0 (unknown), position and velocity sent as valid.
+        vio::OutputDecision decision;
+        decision.position_valid = decision.velocity_valid = true;
+        decision.quality = 0;
         if (quality_on) {
             QualityNumbers qn;
             const vio::ImuWindow iw = t_prev_update >= 0 ? vio::summarize_imu(session.imu, t_prev_update, t_imu)
@@ -482,11 +525,44 @@ int main(int argc, char** argv) {
                 qn.blur = frame_blur;
             }
             write_quality(out, qn);
+            decision = qn.out;
+            // Recovery: the images disagree with the state and nothing is accepted any more. Done
+            // after this row is written; the monitor stays LOST until good frames come back.
+            if (!(qn.q.fails & vio::FAIL_VISUAL_REJECTED)) t_lockout = -1;
+            else if (t_lockout < 0) t_lockout = t_imu;
+            if (recovery_on && t_lockout >= 0 && vio::to_sec(t_imu - t_lockout) >= rec_after_s &&
+                (t_last_recovery < 0 || vio::to_sec(t_imu - t_last_recovery) >= rec_cooldown_s) &&
+                filter.restart_uncertain(rec_v, rec_bg, rec_ba, rec_td, rec_att)) {
+                t_last_recovery = t_imu;
+                ++n_recoveries;
+            }
             ++n_state[static_cast<int>(qn.q.state)];
             n_e1 += qn.e1.flag;
             n_e1_window += std::isfinite(qn.e1.range);
             t_prev_update = t_imu;
             td_prev_update = filter.td();
+        }
+        if (odom_out.is_open()) {
+            // The same estimate as this CSV row (C and C_bg were taken before a recovery restart).
+            const vio::State ws = filter.world_state();
+            vio::OdometryMessage m;
+            m.time_usec = static_cast<uint64_t>(ws.t / 1000);
+            m.p = ws.p;
+            m.q = ws.q;
+            m.v_body = ws.q.conjugate() * ws.v;
+            m.rates = gyro - ws.bg;
+            m.pose_cov = C.block<6, 6>(0, 0);
+            m.vel_cov.block<3, 3>(0, 0) = vio::body_velocity_covariance(ws.q, ws.v, C);
+            const double white = filter_cfg.imu.gyro_noise_density * filter_cfg.imu.gyro_noise_density / rate_window_s;
+            m.vel_cov.block<3, 3>(3, 3) = C_bg + white * Eigen::Matrix3d::Identity();
+            m.position_valid = decision.position_valid;
+            m.velocity_valid = decision.velocity_valid;
+            m.quality = static_cast<int8_t>(decision.position_valid ? decision.quality : -1);
+            const auto frame = vio::mavlink2_frame(vio::kMavOdometryId, vio::kMavOdometryCrcExtra,
+                                                   vio::pack_odometry_payload(m), odom_seq++,
+                                                   static_cast<uint8_t>(odometry_sysid), vio::kMavCompVio);
+            odom_out.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+            ++n_odom;
         }
         if (!faults.empty()) out << ',' << frame_faults;
         out << '\n';
@@ -565,6 +641,8 @@ int main(int argc, char** argv) {
                     "excitation flag on %.1f %% (of %zu frames with a full window)\n",
                     100.0 * n_state[0] / n_out, 100.0 * n_state[1] / n_out, 100.0 * n_state[2] / n_out,
                     100.0 * n_e1 / std::max<size_t>(1, n_e1_window), n_e1_window);
+    if (odom_out.is_open()) std::printf("odometry     %zu MAVLink ODOMETRY messages in %s\n", n_odom, odometry_path.c_str());
+    if (mode == "vio" && recovery_on) std::printf("recovery     %zu restarts after a visual lock-out\n", n_recoveries);
     std::printf("output       %zu poses -> %s\n", n_out, out_path.c_str());
     return 0;
 }

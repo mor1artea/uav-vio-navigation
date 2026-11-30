@@ -357,7 +357,7 @@ bool Msckf::init_landmark(Filter& filter, int64_t id, Timestamp t, const Track& 
 
 bool Msckf::stacked_update(Filter& filter, const std::vector<std::pair<int64_t, Track>>& tracks,
                            const ClonePoses* lin, MsckfStats* st, std::set<int64_t>* passed,
-                           const std::set<int64_t>* only) const {
+                           const std::set<int64_t>* only, const Filter* prior) const {
     const Eigen::MatrixXd& P = filter.covariance();
     const int n = static_cast<int>(P.rows());
     const double var = cfg_.track_drift ? 1.0 : cfg_.pixel_noise * cfg_.pixel_noise;  // whitened: 1
@@ -398,6 +398,21 @@ bool Msckf::stacked_update(Filter& filter, const std::vector<std::pair<int64_t, 
             H.middleRows(row, Hs[i].rows()) = Hs[i];
             r.segment(row, rs[i].size()) = rs[i];
         }
+        if (prior) {
+            // Iterated update: H and r were taken at this filter's estimate x_i; the step is made
+            // from the prior x_0 with r - H (x_0 - x_i) (Gauss-Newton on the same cost). Only the
+            // clone columns of H are non-zero, so only the clone part of x_0 - x_i is needed.
+            Eigen::VectorXd d = Eigen::VectorXd::Zero(n);
+            for (size_t k = 0; k < filter.clones().size(); ++k) {
+                const Clone &a = prior->clones()[k], &b = filter.clones()[k];
+                const Eigen::AngleAxisd aa(a.q * b.q.conjugate());
+                const Eigen::Vector3d dth = aa.angle() * aa.axis();
+                const int i = filter.clone_index(k);
+                d.segment<3>(i) = dth;
+                d.segment<3>(i + 3) = a.p - quat_exp(dth) * b.p;
+            }
+            r -= H * d;
+        }
         if (rows > n) {  // compress: same information in n rows
             const Eigen::HouseholderQR<Eigen::MatrixXd> qr(H);
             r = (qr.householderQ().adjoint() * r).head(n).eval();
@@ -406,6 +421,10 @@ bool Msckf::stacked_update(Filter& filter, const std::vector<std::pair<int64_t, 
         // Joint gate: each track passed its own test, but tracks that are each plausible can still
         // contradict each other (very near points after a long time on the IMU alone, EuRoC
         // liftoff, DESIGN.md section 11). The whole update is skipped if it fails the test.
+        if (prior) {
+            filter.restore(*prior);  // the step and the covariance from the prior, not gated again
+            return filter.update(H, r, var * Eigen::MatrixXd::Identity(H.rows(), H.rows()), false);
+        }
         return filter.update(H, r, var * Eigen::MatrixXd::Identity(H.rows(), H.rows()), true);
     }
     return true;
@@ -506,6 +525,15 @@ MsckfStats Msckf::process(Filter& filter, const CameraFrame& frame, bool still,
             st.no_geometry = first.no_geometry;
             st.update_rejected = true;
         }
+    } else if (cfg_.iterations > 1 && !for_msckf.empty()) {
+        // Iterated update (off by default): the first pass as usual (per-track tests and joint gate
+        // against the prior), then Gauss-Newton steps relinearized at the latest estimate, with the
+        // tracks that passed.
+        const Filter prior = filter;
+        std::set<int64_t> passed;
+        st.update_rejected = !stacked_update(filter, for_msckf, nullptr, &st, &passed);
+        for (int it = 1; it < cfg_.iterations && !st.update_rejected && !passed.empty(); ++it)
+            if (!stacked_update(filter, for_msckf, nullptr, nullptr, nullptr, &passed, &prior)) break;
     } else {
         st.update_rejected = !stacked_update(filter, for_msckf, nullptr, &st);
     }

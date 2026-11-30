@@ -107,6 +107,7 @@ MsckfConfig msckf_config(const YAML::Node& c) {
     m.drift_q = get(c, "filter.track_drift.q_px2_per_deg", m.drift_q);
     m.drift_sigma_max = get(c, "filter.track_drift.sigma_max_px", m.drift_sigma_max);
     m.midpoint_linearization = get(c, "filter.midpoint_linearization", m.midpoint_linearization);
+    m.iterations = std::max(1, get(c, "filter.iterated_update.iterations", m.iterations));
     return m;
 }
 

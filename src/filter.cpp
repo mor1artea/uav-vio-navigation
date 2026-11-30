@@ -539,6 +539,24 @@ void Filter::correct(const Eigen::VectorXd& dx) {
     }
 }
 
+bool Filter::restart_uncertain(double sigma_v, double sigma_bg, double sigma_ba, double sigma_td,
+                               double sigma_att) {
+    if (!initialized_) return false;
+    apply_propagation();
+    const int n = static_cast<int>(P_.rows());
+    auto reset = [&](int i, int size, double sigma) {
+        P_.block(i, 0, size, n).setZero();
+        P_.block(0, i, n, size).setZero();
+        P_.block(i, i, size, size) = sigma * sigma * Eigen::MatrixXd::Identity(size, size);
+    };
+    reset(V, 3, sigma_v);
+    reset(BG, 3, sigma_bg);
+    reset(BA, 3, sigma_ba);
+    reset(TD, 1, sigma_td);
+    P_.block<3, 3>(TH, TH) += sigma_att * sigma_att * Eigen::Matrix3d::Identity();
+    return true;
+}
+
 void Filter::restore(const Filter& saved) {
     const double mp = ms_propagate_, mu = ms_update_;
     *this = saved;

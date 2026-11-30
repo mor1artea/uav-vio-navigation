@@ -40,7 +40,8 @@ here (no Gazebo).
 | `sim/`: SITL + Gazebo open-loop recording, converter to sessions, replay script | implemented, run by Solia (reported) | `sim/test_make_session.py` |
 | Camera capture on the Pi | **missing** | |
 | Live VIO process (anything that is not an offline replay) | **missing** | |
-| MAVLink input (HIGHRES_IMU, landed state) and output (ODOMETRY to EKF3) | **missing**; only `config/vio.yaml` keys and `docs/ARDUPILOT_SETUP.md` | |
+| MAVLink output: ODOMETRY (331) packed as ARDUPILOT_SETUP.md sections 3 and 5 say, written to a file by `vio_replay --odometry-out` (section 13) | implemented, **offline only** (no serial or UDP sender) | `test_mavlink_odometry` (byte-identical to pymavlink), `tools/check_odometry.py` |
+| MAVLink input (HIGHRES_IMU, landed state) and a live sender | **missing**; only `config/vio.yaml` keys and `docs/ARDUPILOT_SETUP.md` | |
 | Pi recorder, recording converter, real calibration | **missing** (specs in RECORDING.md, CALIBRATION.md) | |
 | Closed loop in SITL (our output into EKF3) | **missing** (needs the MAVLink output) | |
 
@@ -311,6 +312,8 @@ python3 sim/test_make_session.py
 | imu_propagation, camera_models, frontend, filter, inject, metrics | pass | pass |
 | quality (old checks + 7 new) | pass | pass (the new checks use signals and caps that do not exist on `fd39b04`; the fault replays of B4 and B5 are their reproduction) |
 | robustness (new, 8 checks) | 7 of 8 fail when built against the `fd39b04` sources (all but "valid session loads") | pass |
+| mavlink_odometry (new, 5 checks: checksum, frame identical to pymavlink 2.4, NaN when invalid, body velocity covariance against a numerical Jacobian) | does not exist | pass |
+| iterated_recovery (new, 10 checks: iterated update finite, consistent and converging; restart covariance structure) | does not exist | pass |
 | `sim/test_make_session.py` | ok | ok (unchanged) |
 | Build warnings with `-Wall -Wextra` | none | none |
 
@@ -336,18 +339,108 @@ disarmed, collects machine-readable evidence, and says for each artifact why it 
 | NaN into the state through the gate (B1) | fixed, tested |
 | Repeated frames counted twice (B2), loader accepting NaN / repeats (B3) | fixed, tested |
 | Monitor misses straight-leg / constant-turn drift (B4) | fixed (detected), estimator drift itself remains |
-| Frozen image and visual lock-out not detected (B5) | detected (LOST); recovery not built (owner decision D2) |
-| Overconfident covariance on unexcited legs (S2) | open, owner decision (midpoint or iterated update, or inflation) |
+| Frozen image and visual lock-out not detected (B5) | detected (LOST); recovery built behind `filter.recovery.enabled` (off), mixed results (section 13), owner decision D2 |
+| Overconfident covariance on unexcited legs (S2) | open, owner decision. The iterated update was built and measured (section 13): it does not fix S2 and hides it from the monitor |
 | td online estimate overconfident (S3) | open, recommendation in section 7 |
 | IMU gap noise switch (S5) | evidence says turn it on; owner decision |
-| Live module, camera capture, MAVLink I/O | not implemented: blocks Levels 4-5 |
+| Live module, camera capture, MAVLink input, live ODOMETRY sender | not implemented: blocks Levels 4-5. The ODOMETRY packing exists and is checked offline (section 13) |
 | Which estimator SITL should run (SIM type 10 vs EKF3) | **architecture decision needed** |
 | Sim replay results on Gazebo data, real sensor timing | NOT VERIFIED, needs Solia's artifacts |
 | EuRoC re-run | NOT VERIFIED here (network) |
 
 **PARTIALLY READY - REMAINING BLOCKERS.** Ready for the next Level 3 step (offline replay of Solia's
-SITL recordings with the fixed monitor). Not ready for Level 4 or 5: the MAVLink output and a live
-module do not exist, and the closed-loop estimator configuration is not decided.
+SITL recordings with the fixed monitor). Not ready for Level 4 or 5: a live module and a live MAVLink
+sender do not exist (the ODOMETRY packing does), and the closed-loop estimator configuration is not decided.
+
+## 13. Follow-up: iterated update, recovery after a lock-out, ODOMETRY output
+
+Done after the first push, on the owner's request. The two estimator changes are switches that are
+off by default: with `config/vio.yaml` as committed, the 48 benchmark runs give output identical to
+the first audit commit (every column but the timings). Turning either on is the owner's decision.
+
+### 13.1 Iterated MSCKF update (`filter.iterated_update.iterations`, default 1 = off)
+
+What it does: after the usual gated update (which decides which tracks pass), the stacked update is
+linearized again at the updated clones and applied from the same prior (Gauss-Newton, the residual
+corrected by `H (x0 - x_i)` over the clone blocks), `iterations - 1` more times. Code:
+`Msckf::stacked_update` with `prior`, `src/msckf.cpp`.
+
+6 seeds, median, 2 iterations against 1 (3 iterations were close to 2):
+
+| Scenario | ATE | Velocity NEES | Notes |
+|---|---|---|---|
+| fig8 | 0.194 % -> 0.126 % | | |
+| line_sturn | 1.51 % -> 0.39 % | 13 -> 1.6 | |
+| line_speed | 6.31 % -> 0.48 % | 55 -> 2.6 | |
+| approach_hover | 0.226 % -> 0.202 % | | |
+| line_const | 12.9 % -> 14.3 % | 54 -> 142 | the new "velocity not observed" cap is set on 30 % of rows instead of 84 %, and 67 % of the rows with more than 1 m/s error are GOOD: the iteration makes the covariance shrink further on the unobservable leg and hides the drift from the monitor |
+| loop_const | 4.9 % -> 6.0 % | | |
+| loop_sturn | 0.49 % -> 0.59 % | | |
+| hover | worse: max velocity error 5.8 -> 9.3 m/s | | |
+
+Rendered 30 s session: 0.119 % -> 0.124 %. Drift-noise sessions (track drift on, track age 72):
+1.41 -> 2.76 %, 2.37 -> 1.89 %, 5.82 -> 1.74 %.
+
+Conclusion: a real gain where there is excitation (turns, speed changes), a loss where there is none,
+and on constant-speed legs it defeats the B4 detection. It does not fix S2. Recommendation: keep it
+off; if it is wanted for its gains, it needs a guard that falls back to one iteration while the
+velocity-not-observed cap is set, and the benchmark again.
+
+### 13.2 Recovery after a visual lock-out (`filter.recovery.enabled`, default false)
+
+What it does: when the visual lock-out fail (B5, `FAIL_VISUAL_REJECTED`) has lasted
+`after_lockout_s` (3 s), `Filter::restart_uncertain` drops every correlation of velocity, gyro and
+accelerometer biases and td, sets their variances to the configured sigmas (3 m/s, 0.01 rad/s,
+0.2 m/s^2, 10 ms) and adds (2 deg)^2 to the attitude variance. The mean is not moved. Position keeps
+its value and variance. At most one restart per `cooldown_s` (5 s). `vio_replay` prints how many
+restarts happened. No GPS or ground truth is used.
+
+Fault replays (one seed each, error against ground truth; "bad rows GOOD" = share of rows with more
+than 1 m/s velocity error that the monitor called GOOD):
+
+| Session, fault | Off: max vel error, position error at the end | On (after 3 s): same | Restarts |
+|---|---|---|---|
+| fig8_1, frozen 5 s | 20.4 m/s, 355 m | 4.8 m/s, 12 m | 1 |
+| fig8_1, frozen 10 s | 30.9 m/s, 638 m | 13.3 m/s, 165 m | 1 |
+| approach_hover_1, frozen 5 s | 5.1 m/s, 24 m | 4.3 m/s, 9 m | 1 |
+| approach_hover_1, frozen 10 s | 15.5 m/s, 192 m | 12.9 m/s, 180 m | 1 |
+| fig8_2, frozen 5 s and 10 s | 1.2 / 3.1 m/s | same (no restart) | 0 |
+| any session, frozen 2 s | | same (no restart) | 0 |
+| fig8_1, outliers 5 s | 0.66 m/s, 0.9 m | 2.9 m/s, 1.3 m | 1 |
+| fig8_2, outliers 5 s | 1.1 m/s, bad rows GOOD 0.14 | 2.7 m/s, bad rows GOOD 0.61 | 1 |
+
+With the restart at once (after 0 s) instead of after 3 s, it also fired on 2 s freezes the filter
+survives by itself and made them worse, and once (approach_hover_1, outliers) it diverged to 22 m/s.
+Fault-free: 0 restarts on all 54 sessions of the benchmark folder (the 48 benchmark runs and 6 extra).
+
+Conclusion: it turns the worst freezes from hundreds of meters into tens, but it also makes some
+faults the filter would survive worse, and after a restart the monitor goes back to GOOD while the
+velocity error is still above 1 m/s (bad rows GOOD up to 0.61). That second point is a safety problem:
+the monitor would need a "recovering" state (for example DEGRADED until the velocity sigma has come
+back down) before this is turned on. Recommendation: keep it off, owner decision D2.
+
+### 13.3 MAVLink ODOMETRY output (`vio_replay --odometry-out file [--sysid N]`)
+
+`include/vio/mavlink_odometry.h`, `src/mavlink_odometry.cpp`: message 331 packed by hand (no MAVLink
+library), MAVLink 2 frame, X.25 checksum with CRC_EXTRA 91, trailing zeros cut. Contents follow
+ARDUPILOT_SETUP.md sections 3 and 5: `frame_id` 20 (LOCAL_FRD), `child_frame_id` 12 (BODY_FRD), IMU
+position NED, attitude body to NED, velocity in body FRD, body rates (gyro minus bias), the real
+[p, theta] covariance (upper triangle), the body velocity covariance from the [theta, v] covariance,
+rate covariance from the gyro bias variance plus the white noise over the rate window, estimator type
+VIO, component 197. LOST: NaN position and velocity, first covariance element NaN, quality -1.
+DEGRADED / GOOD: the monitor score. Velocity NaN when the monitor says it is not valid.
+`reset_counter` stays 0 (nothing in the filter jumps the position).
+
+Checks: `test_mavlink_odometry` compares a whole frame byte for byte with pymavlink 2.4 and the body
+velocity covariance with a numerical Jacobian. `tools/check_odometry.py odom.bin run.csv` decodes the
+file with pymavlink and compares every message with the CSV row of the same run: 458 of 458
+(fig8_1 with a frozen fault, 232 with quality -1) and 2101 of 2101 (line_sturn_1) passed.
+
+Limits: offline only (a file, no serial or UDP port, no live process). One message per update frame,
+which is 5 Hz with the synthetic replay config: ArduPilot calls the source unhealthy after 300 ms
+without a message, so a live sender should send at the camera rate or at least 10 Hz. The 4.6.3
+posErr mapping problem (ARDUPILOT_SETUP.md section 3) is unchanged: what is sent is the honest
+covariance. Not tried against SITL (NOT VERIFIED).
 
 ## Addendum: rendered images, tracker inside the replay
 
