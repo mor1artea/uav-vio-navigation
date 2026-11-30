@@ -75,6 +75,16 @@ std::vector<Timestamp> read_timestamps(const fs::path& file) {
     return out;
 }
 
+void load_imu_yaml(Session& s, const fs::path& dir) {
+    const YAML::Node y = load_yaml(dir / "sensor.yaml");
+    s.imu_noise.gyro_noise_density = y["gyroscope_noise_density"].as<double>();
+    s.imu_noise.gyro_random_walk = y["gyroscope_random_walk"].as<double>();
+    s.imu_noise.accel_noise_density = y["accelerometer_noise_density"].as<double>();
+    s.imu_noise.accel_random_walk = y["accelerometer_random_walk"].as<double>();
+    s.imu_noise.rate_hz = y["rate_hz"].as<double>();
+    s.imu_fc_filtered = y["fc_filtered"] && y["fc_filtered"].as<bool>();
+}
+
 void load_imu(Session& s, const fs::path& dir) {
     const auto rows = read_csv(dir / "data.csv", 7);
     const auto stamps = read_timestamps(dir / "data.csv");
@@ -85,13 +95,7 @@ void load_imu(Session& s, const fs::path& dir) {
         s.imu[i].gyro = Eigen::Vector3d(r[1], r[2], r[3]);
         s.imu[i].accel = Eigen::Vector3d(r[4], r[5], r[6]);
     }
-    const YAML::Node y = load_yaml(dir / "sensor.yaml");
-    s.imu_noise.gyro_noise_density = y["gyroscope_noise_density"].as<double>();
-    s.imu_noise.gyro_random_walk = y["gyroscope_random_walk"].as<double>();
-    s.imu_noise.accel_noise_density = y["accelerometer_noise_density"].as<double>();
-    s.imu_noise.accel_random_walk = y["accelerometer_random_walk"].as<double>();
-    s.imu_noise.rate_hz = y["rate_hz"].as<double>();
-    s.imu_fc_filtered = y["fc_filtered"] && y["fc_filtered"].as<bool>();
+    load_imu_yaml(s, dir);
 }
 
 // Feature observations: timestamp, feature id, u, v. Rows of one frame are consecutive. Written by
@@ -113,7 +117,7 @@ std::vector<CameraFrame> read_features(const fs::path& file) {
     return frames;
 }
 
-void load_camera(Session& s, const fs::path& dir, const std::string& features_file) {
+void load_camera_yaml(Session& s, const fs::path& dir) {
     const YAML::Node y = load_yaml(dir / "sensor.yaml");
     CameraInfo& c = s.camera;
     const auto intr = y["intrinsics"].as<std::vector<double>>();
@@ -132,7 +136,20 @@ void load_camera(Session& s, const fs::path& dir, const std::string& features_fi
     if (T.size() != 16) throw std::runtime_error("cam0 T_BS must have 16 values");
     for (int r = 0; r < 4; ++r)
         for (int col = 0; col < 4; ++col) c.T_body_cam(r, col) = T[r * 4 + col];
+}
 
+void load_session_yaml(Session& s, const fs::path& root) {
+    if (fs::exists(root / "session.yaml")) {
+        const YAML::Node y = load_yaml(root / "session.yaml");
+        if (y["gravity_world"]) {
+            const auto g = y["gravity_world"].as<std::vector<double>>();
+            s.gravity_world = Eigen::Vector3d(g.at(0), g.at(1), g.at(2));
+        }
+    }
+}
+
+void load_camera(Session& s, const fs::path& dir, const std::string& features_file) {
+    load_camera_yaml(s, dir);
     if (!features_file.empty() || fs::exists(dir / "features.csv")) {
         s.frames = read_features(features_file.empty() ? dir / "features.csv" : fs::path(features_file));
     } else {
@@ -195,13 +212,7 @@ Session load_session(const std::string& path, const std::string& features_file) 
         for (size_t i = 0; i < rows.size(); ++i) s.baro.emplace_back(stamps[i], rows[i][1]);
     }
 
-    if (fs::exists(root / "session.yaml")) {
-        const YAML::Node y = load_yaml(root / "session.yaml");
-        if (y["gravity_world"]) {
-            const auto g = y["gravity_world"].as<std::vector<double>>();
-            s.gravity_world = Eigen::Vector3d(g.at(0), g.at(1), g.at(2));
-        }
-    }
+    load_session_yaml(s, root);
 
     auto by_time = [](const auto& a, const auto& b) { return a.t < b.t; };
     if (!std::is_sorted(s.imu.begin(), s.imu.end(), by_time) ||
@@ -214,6 +225,16 @@ Session load_session(const std::string& path, const std::string& features_file) 
         if (s.frames[k].t == s.frames[k - 1].t)
             throw std::runtime_error(path + ": camera time stamp " + std::to_string(s.frames[k].t) + " repeated");
     if (s.imu.empty() || s.frames.empty()) throw std::runtime_error(path + ": no IMU or camera data");
+    return s;
+}
+
+Session load_calibration(const std::string& path) {
+    Session s;
+    s.path = path;
+    const fs::path root(path);
+    load_imu_yaml(s, root / "mav0" / "imu0");
+    load_camera_yaml(s, root / "mav0" / "cam0");
+    load_session_yaml(s, root);
     return s;
 }
 

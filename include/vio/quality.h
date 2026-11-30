@@ -19,7 +19,18 @@
 //     (where the velocity is sent as NaN); LOST when there was no good frame for lost_after_bad_s,
 //     or the velocity sigma is above vel_sigma_lost. Back to GOOD only after good_frames_to_recover
 //     good frames in a row, each with the velocity sigma at or below vel_sigma_degraded. LOST is
-//     left only to GOOD (or to DEGRADED while a cap holds, below). The monitor starts in DEGRADED.
+//     left only through RECOVERING (below; with recovering_min_s <= 0 directly to GOOD, or to
+//     DEGRADED while a cap holds, as before). The monitor starts in DEGRADED.
+//   - RECOVERING (docs/FULL_IMPLEMENTATION_AND_FIX_REPORT.md, task 3): after LOST the K good frames
+//     only show that the images are usable again, not that the state is right. The fault replays
+//     found GOOD 0.2 s after LOST with velocity errors of 1 to 3 m/s at a sigma below 0.9 m/s. In
+//     RECOVERING nothing is sent (score -1, position and velocity NaN, as in LOST). It ends in LOST
+//     at the first frame that is not good (or a velocity sigma above vel_sigma_degraded, or the LOST
+//     conditions), and in GOOD (DEGRADED while a cap holds) when all of these hold: recovering_min_s
+//     in RECOVERING (recovering_after_restart_s when a recovery restart, note_restart(), was made
+//     since the last valid output), at least recovering_min_visual_frames frames with an accepted
+//     visual update (or a zero-velocity update: standing still, the velocity is measured directly), and the velocity sigma not above recovering_sigma_growth_max times its lowest
+//     value in RECOVERING (the updates bring it down; a sigma that grows is not converging).
 //   - the position sigma does not change the state or the score (your decision, 2026-11-26).
 //   - two conditions cap the state at DEGRADED (QualityResult::caps; the FC still fuses DEGRADED).
 //     They are not failed frames: they do not count for LOST, and LOST is entered and left as
@@ -81,6 +92,10 @@ struct QualityConfig {
     double vel_sigma_degraded = 0.9;  // output.velocity_nan_sigma_factor * output.viso_vel_m_nse
     double vel_sigma_lost = 2.0;
     int good_frames_to_recover = 5;
+    double recovering_min_s = 2.0;           // RECOVERING, see above; <= 0: off (LOST -> GOOD as before)
+    double recovering_after_restart_s = 4.0;
+    int recovering_min_visual_frames = 10;
+    double recovering_sigma_growth_max = 1.1;
     double few_tracks_window_s = 1.0;  // caps, see above
     int few_tracks_min = 3;
     double old_landmark_age_s = 60.0;
@@ -118,7 +133,7 @@ struct FrameSignals {
     double oldest_landmark_age_s = -1;  // -1: no landmark
 };
 
-enum class QualityState { GOOD = 0, DEGRADED = 1, LOST = 2 };
+enum class QualityState { GOOD = 0, DEGRADED = 1, LOST = 2, RECOVERING = 3 };
 
 // Bits of QualityResult::fails, one per frame check.
 enum QualityFail : unsigned {
@@ -145,11 +160,18 @@ class QualityMonitor {
 public:
     explicit QualityMonitor(const QualityConfig& cfg) : cfg_(cfg) {}
     QualityResult update(const FrameSignals& s);
-    // The output found the covariance unusable: LOST from here on, left only to GOOD as usual.
+    // A recovery restart (Filter::restart_uncertain) was made after this update: LOST, and the next
+    // RECOVERING lasts at least recovering_after_restart_s.
+    void note_restart() {
+        force_lost();
+        restarted_ = true;
+    }
+    // The output found the covariance unusable: LOST from here on, left only through RECOVERING.
     void force_lost() {
         state_ = QualityState::LOST;
         good_in_row_ = clean_in_row_ = 0;
     }
+    QualityState state() const { return state_; }
 
 private:
     // CAP_VEL_UNOBSERVED (see above); growth: QualityResult::vel_var_growth.
@@ -167,6 +189,10 @@ private:
     int rejected_run_ = 0;         // tracks rejected since then
     std::deque<std::pair<Timestamp, double>> var_v_;  // sigma_v^2 per update frame, last window
     Timestamp var_since_ = -1;  // start of the current run (a still period or a NaN restarts it)
+    Timestamp rec_since_ = -1;  // RECOVERING since
+    int rec_visual_ = 0;        // frames with an accepted visual update in RECOVERING
+    double rec_sigma_min_ = 0;  // lowest velocity sigma in RECOVERING
+    bool restarted_ = false;    // a recovery restart since the last valid output
 };
 
 // What would be sent for this frame (no MAVLink here). The covariance is the filter's, unchanged.
@@ -176,7 +202,7 @@ struct OutputDecision {
     int quality = -1;
 };
 
-// Position: valid unless LOST, and only with a finite, positive definite position covariance
+// Position: valid unless LOST or RECOVERING, and only with a finite, positive definite position covariance
 // (never a NaN covariance with a valid position). Velocity: valid with the position and the
 // velocity sigma at or below vel_sigma_degraded. If the covariance is unusable the monitor is
 // forced to LOST and the result says so.

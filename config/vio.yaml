@@ -124,9 +124,20 @@ filter:
     sigma_att_deg: 2.0
     after_lockout_s: 3.0         # only after the lock-out has lasted this long (shorter ones heal alone)
     cooldown_s: 5.0              # at most one restart per this time
+  frozen_frames: skip            # skip | fuse. A frame whose features did not move at all since the last
+                                 # update frame (quality.frozen_motion_max_px: a repeated camera buffer)
+                                 # is not given to the MSCKF while the IMU is not still. fuse = earlier
+                                 # behaviour (fault replays: gyro bias and attitude pulled off, up to
+                                 # 18 m/s velocity error after 10 s frozen). FULL_IMPLEMENTATION_AND_FIX_REPORT.md
   iterated_update:               # Gauss-Newton relinearization of the stacked MSCKF update at the
     iterations: 1                # updated clones, from the same prior. 1 = off. Helps on turns and
                                  # speed changes, hides drift on constant-speed legs (audit report 13)
+    guard: none                  # none | excitation: iterate only on update frames where the horizontal
+    min_accel_change_m_s2: 0.5   # acceleration in the path frame (along / across track) varied by at least
+                                 # this much over quality.excitation.window_s above min_speed_m_s.
+                                 # Candidate for SITL (synthetic benchmark, held-out seeds 7-9, report
+                                 # task 4): iterations 2 + guard excitation + 0.5. Not the default:
+                                 # synthetic evidence only, and loop_sturn seeds 1-6 got worse.
   imu_gap_noise:                 # extra process noise across IMU gaps longer than quality.imu_gap_max_ms
     enabled: false               # (filter.h; DESIGN.md section 11, "Piece 2"). Off: as before
     accel_sigma_m_s2: 0.4        # how far the true mean acceleration over the gap can be from the two edge
@@ -189,7 +200,13 @@ quality:
   td_change_max_ms: 10           # td change since the last update frame
   max_speed_m_s: 25.0            # anything faster is treated as a filter error
   lost_velocity_sigma_m_s: 2.0   # LOST above this; DEGRADED above output.velocity_nan_sigma_factor x viso_vel_m_nse
-  good_frames_to_recover: 5      # good update frames in a row before GOOD again
+  good_frames_to_recover: 5      # good update frames in a row to leave LOST (into RECOVERING)
+  recovering:                    # after LOST nothing is sent until the state has shown it converges
+    min_s: 2.0                   # (quality.h). Leaves to GOOD after min_s with every frame good, at least
+    after_restart_min_s: 4.0     # min_visual_frames frames with an accepted visual (or zero-velocity)
+    min_visual_frames: 10        # update, and the velocity sigma at most max_sigma_growth x its lowest
+    max_sigma_growth: 1.1        # value in RECOVERING. A failed frame: back to LOST. min_s 0: off
+                                 # (LOST -> GOOD after good_frames_to_recover, the earlier behaviour).
   frozen_motion_max_px: 0.001    # features did not move at all since the last update frame: frozen image
   visual_rejected:               # visual lock-out: no track or landmark accepted for duration_s while at
     duration_s: 1.0              # least min_tracks tracks were rejected: a failed frame (2 s of them: LOST)

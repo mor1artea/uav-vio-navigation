@@ -46,6 +46,10 @@ struct Session {
 // feature observations from that file (for example the output of vio_track on EuRoC images).
 Session load_session(const std::string& path, const std::string& features_file = "");
 
+// Only the sensor descriptions of a session folder (mav0/imu0/sensor.yaml, mav0/cam0/sensor.yaml,
+// session.yaml), no data: for live input, where the measurements come from a stream.
+Session load_calibration(const std::string& path);
+
 // Calls the handlers for all IMU samples and camera frames in time order. At equal time stamps the
 // IMU sample comes first, so the filter has the IMU data up to the frame time.
 void replay(const Session& session,

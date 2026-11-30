@@ -19,7 +19,8 @@ def quat_rot(q):
                      [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
 
 
-def main(bin_path, csv_path):
+def parse_file(bin_path):
+    """All MAVLink messages in a file of concatenated frames, and the number of parse errors."""
     mav = mavlink.MAVLink(None)
     mav.robust_parsing = False
     msgs = []
@@ -27,13 +28,26 @@ def main(bin_path, csv_path):
     for i in range(0, len(data), 4096):
         for m in mav.parse_buffer(data[i:i + 4096]) or []:
             msgs.append(m)
+    return msgs, mav.total_receive_errors
+
+
+def main(bin_path, csv_path):
+    msgs, errors = parse_file(bin_path)
+    bad = compare(msgs, csv_path, errors)
+    n_lost = sum(1 for m in msgs if getattr(m, "quality", 0) == -1)
+    print(f"{len(msgs)} ODOMETRY messages, {n_lost} with quality -1: {'ok' if not bad else 'FAIL'}")
+    return 0 if not bad else 1
+
+
+def compare(msgs, csv_path, errors=0):
+    """Checks decoded ODOMETRY messages against the CSV rows of the same run; returns the problems."""
     header = open(csv_path).readline().lstrip("#").strip().split(",")
     rows = np.genfromtxt(csv_path, delimiter=",", skip_header=1)
     rows = rows.reshape(-1, len(header))
     col = {k: i for i, k in enumerate(header)}
     bad = []
-    if mav.total_receive_errors:
-        bad.append(f"{mav.total_receive_errors} frames failed to parse")
+    if errors:
+        bad.append(f"{errors} frames failed to parse")
     if len(msgs) != len(rows):
         bad.append(f"{len(msgs)} messages for {len(rows)} rows")
     quality_cols = "q_state" in col
@@ -74,9 +88,7 @@ def main(bin_path, csv_path):
             break
     for b in bad[:20]:
         print("FAIL", b)
-    n_lost = sum(1 for m in msgs if getattr(m, "quality", 0) == -1)
-    print(f"{len(msgs)} ODOMETRY messages, {len(rows)} rows, {n_lost} with quality -1: {'ok' if not bad else 'FAIL'}")
-    return 0 if not bad else 1
+    return bad
 
 
 if __name__ == "__main__":

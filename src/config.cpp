@@ -149,6 +149,10 @@ QualityConfig quality_config(const YAML::Node& c) {
     q.vel_sigma_degraded = get(c, "output.velocity_nan_sigma_factor", 3.0) * get(c, "output.viso_vel_m_nse", 0.3);
     q.vel_sigma_lost = get(c, "quality.lost_velocity_sigma_m_s", q.vel_sigma_lost);
     q.good_frames_to_recover = get(c, "quality.good_frames_to_recover", q.good_frames_to_recover);
+    q.recovering_min_s = get(c, "quality.recovering.min_s", q.recovering_min_s);
+    q.recovering_after_restart_s = get(c, "quality.recovering.after_restart_min_s", q.recovering_after_restart_s);
+    q.recovering_min_visual_frames = get(c, "quality.recovering.min_visual_frames", q.recovering_min_visual_frames);
+    q.recovering_sigma_growth_max = get(c, "quality.recovering.max_sigma_growth", q.recovering_sigma_growth_max);
     q.score_floor = get(c, "output.viso_qual_min", q.score_floor);
     q.few_tracks_window_s = get(c, "quality.few_tracks.window_s", q.few_tracks_window_s);
     q.few_tracks_min = get(c, "quality.few_tracks.min_tracks", q.few_tracks_min);

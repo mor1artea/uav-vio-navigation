@@ -78,7 +78,11 @@ void test_state_machine() {
     for (int i = 0; i < 4; ++i) st = m.update(good_frame(t += kFrame)).state;
     check(st == QualityState::LOST, "4 good frames after LOST: still LOST");
     const vio::QualityResult back = m.update(good_frame(t += kFrame));
-    check(back.state == QualityState::GOOD, "5th good frame: GOOD again");
+    check(back.state == QualityState::RECOVERING && back.score == -1, "5th good frame: RECOVERING (nothing sent yet)");
+    int n_rec = 0;
+    while (m.update(good_frame(t += kFrame)).state == QualityState::RECOVERING) ++n_rec;
+    // 10 frames with visual updates (the first one counted on entry) and 2 s: 9 more frames, 2.7 s.
+    check(n_rec == 8, "GOOD after 10 frames with visual updates and at least 2 s in RECOVERING", n_rec + 1);
     const vio::QualityResult gap = m.update(good_frame(t += 3'000'000'000));
     check(gap.state == QualityState::LOST, "a good frame after a 3 s gap without frames: LOST");
 }
@@ -101,7 +105,7 @@ void test_velocity_sigma() {
     check(l.state == QualityState::LOST && l.score == -1, "velocity sigma 2.1 m/s: LOST");
     int n = 0;
     while (m.update(good_frame(t += kFrame)).state != QualityState::GOOD) ++n;
-    check(n == 4, "back to GOOD on the 5th good frame with sigma 0.2 m/s", n + 1);
+    check(n == 13, "back to GOOD on the 14th good frame (5 to leave LOST, 9 more in RECOVERING)", n + 1);
     // DEGRADED at the edge of LOST, every check failing: the score stays at the floor.
     vio::QualityConfig cf;
     cf.score_floor = 20;
@@ -339,6 +343,162 @@ void test_frozen_and_lockout() {
 
 }  // namespace
 
+// RECOVERING (quality.h): GOOD -> DEGRADED -> LOST -> RECOVERING -> GOOD, and every way back to LOST.
+void test_recovering() {
+    vio::QualityConfig cfg;
+    auto lost_monitor = [&](vio::QualityMonitor& m, vio::Timestamp& t) {
+        for (int i = 0; i < 6; ++i) m.update(good_frame(t += kFrame));
+        while (m.update(blind_frame(t += kFrame)).state != QualityState::LOST) {
+        }
+    };
+    {
+        vio::QualityMonitor m(cfg);
+        vio::Timestamp t = 0;
+        std::vector<QualityState> path;
+        auto note = [&](QualityState s) {
+            if (path.empty() || path.back() != s) path.push_back(s);
+        };
+        for (int i = 0; i < 6; ++i) note(m.update(good_frame(t += kFrame)).state);
+        for (int i = 0; i < 10; ++i) note(m.update(blind_frame(t += kFrame)).state);
+        vio::QualityResult q;
+        bool sent_in_recovering = false;
+        for (int i = 0; i < 20; ++i) {
+            q = m.update(good_frame(t += kFrame));
+            note(q.state);
+            if (q.state == QualityState::RECOVERING) {
+                const vio::OutputDecision o = vio::decide_output(q, m, Eigen::Matrix3d::Identity(), cfg);
+                sent_in_recovering |= o.position_valid || o.velocity_valid || o.quality != -1;
+            }
+        }
+        const std::vector<QualityState> want = {QualityState::DEGRADED, QualityState::GOOD, QualityState::DEGRADED,
+                                                QualityState::LOST, QualityState::RECOVERING, QualityState::GOOD};
+        check(path == want, "path GOOD -> DEGRADED -> LOST -> RECOVERING -> GOOD", static_cast<double>(path.size()));
+        check(!sent_in_recovering, "RECOVERING: nothing sent (position and velocity NaN, quality -1)");
+    }
+    {   // a failed frame in RECOVERING: back to LOST, and the count starts again
+        vio::QualityMonitor m(cfg);
+        vio::Timestamp t = 0;
+        lost_monitor(m, t);
+        for (int i = 0; i < 7; ++i) m.update(good_frame(t += kFrame));
+        const bool was_recovering = m.state() == QualityState::RECOVERING;
+        vio::FrameSignals few = good_frame(t += kFrame);
+        few.features = 5;
+        const bool relost = m.update(few).state == QualityState::LOST;
+        int n = 0;
+        while (m.update(good_frame(t += kFrame)).state != QualityState::GOOD && n < 100) ++n;
+        check(was_recovering && relost && n == 13, "a failed frame in RECOVERING: LOST, then 5 + 9 good frames again",
+              n + 1);
+    }
+    {   // velocity sigma above the DEGRADED limit in RECOVERING: LOST
+        vio::QualityMonitor m(cfg);
+        vio::Timestamp t = 0;
+        lost_monitor(m, t);
+        for (int i = 0; i < 6; ++i) m.update(good_frame(t += kFrame));
+        check(m.update(good_frame(t += kFrame, 1.0)).state == QualityState::LOST, "sigma 1.0 m/s in RECOVERING: LOST");
+    }
+    {   // no accepted visual update (the frames pass, but nothing is fused): stays in RECOVERING
+        vio::QualityMonitor m(cfg);
+        vio::Timestamp t = 0;
+        lost_monitor(m, t);
+        vio::QualityResult q;
+        for (int i = 0; i < 40; ++i) {
+            vio::FrameSignals f = good_frame(t += kFrame);
+            f.msckf_used = 0;
+            f.msckf_rejected = 0;
+            q = m.update(f);
+        }
+        const bool held = q.state == QualityState::RECOVERING;
+        vio::FrameSignals lm = good_frame(t += kFrame);
+        lm.msckf_used = 0;
+        lm.msckf_rejected = 0;
+        lm.landmark_used = 4;  // landmark updates count as visual updates
+        int n = 1;
+        while (m.update(lm).state == QualityState::RECOVERING && n < 100) {
+            lm.t = t += kFrame;
+            ++n;
+        }
+        check(held && n == 10, "12 s without a fused track: still RECOVERING; 10 landmark frames then GOOD", n);
+    }
+    {   // a growing velocity sigma: not converging, held in RECOVERING until it comes down
+        vio::QualityMonitor m(cfg);
+        vio::Timestamp t = 0;
+        lost_monitor(m, t);
+        double sig = 0.3;
+        vio::QualityResult q;
+        for (int i = 0; i < 30; ++i) q = m.update(good_frame(t += kFrame, sig += 0.015));
+        const bool held = q.state == QualityState::RECOVERING;
+        int n = 0;
+        while (m.update(good_frame(t += kFrame, 0.3)).state == QualityState::RECOVERING && n < 100) ++n;
+        check(held && n == 0, "sigma growing 0.3 -> 0.75 m/s: held in RECOVERING; back to 0.3: GOOD", q.sigma_v);
+    }
+    {   // a recovery restart: at least 4 s in RECOVERING
+        vio::QualityMonitor m(cfg);
+        vio::Timestamp t = 0;
+        lost_monitor(m, t);
+        m.note_restart();
+        vio::Timestamp t_rec = -1;
+        QualityState st{};
+        int n = 0;
+        while ((st = m.update(good_frame(t += kFrame)).state) != QualityState::GOOD && n < 100) {
+            if (st == QualityState::RECOVERING && t_rec < 0) t_rec = t;
+            ++n;
+        }
+        const double s_rec = (t - t_rec) * 1e-9;
+        check(s_rec >= 4.0 && s_rec < 4.0 + 0.31, "after a recovery restart: GOOD after 4 s in RECOVERING (s)", s_rec);
+        // and the next episode without a restart takes 2.7 s again (the flag is cleared)
+        lost_monitor(m, t);
+        n = 0;
+        while (m.update(good_frame(t += kFrame)).state != QualityState::GOOD && n < 100) ++n;
+        check(n == 13, "the next episode without restart: the normal 5 + 9 frames", n + 1);
+    }
+    {   // a restart while GOOD (the pipeline restarts only in a lock-out, but the monitor must not
+        // keep sending): LOST at once
+        vio::QualityMonitor m(cfg);
+        vio::Timestamp t = 0;
+        for (int i = 0; i < 6; ++i) m.update(good_frame(t += kFrame));
+        m.note_restart();
+        check(m.state() == QualityState::LOST, "note_restart while GOOD: LOST");
+    }
+    {   // an unusable covariance in RECOVERING: LOST
+        vio::QualityMonitor m(cfg);
+        vio::Timestamp t = 0;
+        lost_monitor(m, t);
+        vio::QualityResult q;
+        for (int i = 0; i < 6; ++i) q = m.update(good_frame(t += kFrame));
+        Eigen::Matrix3d bad = Eigen::Matrix3d::Identity();
+        bad(0, 0) = NAN;
+        const vio::OutputDecision o = vio::decide_output(q, m, bad, cfg);
+        check(q.state == QualityState::LOST && m.state() == QualityState::LOST && !o.position_valid,
+              "NaN position covariance in RECOVERING: LOST");
+    }
+    {   // repeated losses: each episode goes through RECOVERING
+        vio::QualityMonitor m(cfg);
+        vio::Timestamp t = 0;
+        int episodes = 0, recovered_through = 0;
+        for (int e = 0; e < 5; ++e) {
+            lost_monitor(m, t);
+            ++episodes;
+            bool seen_rec = false;
+            QualityState st{};
+            int n = 0;
+            while ((st = m.update(good_frame(t += kFrame)).state) != QualityState::GOOD && n++ < 100)
+                seen_rec |= st == QualityState::RECOVERING;
+            recovered_through += seen_rec;
+        }
+        check(recovered_through == episodes, "5 losses in a row: each one through RECOVERING", recovered_through);
+    }
+    {   // switched off: the earlier behaviour (GOOD on the 5th good frame)
+        vio::QualityConfig off = cfg;
+        off.recovering_min_s = 0;
+        vio::QualityMonitor m(off);
+        vio::Timestamp t = 0;
+        lost_monitor(m, t);
+        int n = 0;
+        while (m.update(good_frame(t += kFrame)).state != QualityState::GOOD && n < 100) ++n;
+        check(n == 4, "recovering.min_s 0: GOOD on the 5th good frame (earlier behaviour)", n + 1);
+    }
+}
+
 int main() {
     test_state_machine();
     test_velocity_sigma();
@@ -350,6 +510,7 @@ int main() {
     test_cap_old_landmarks();
     test_cap_velocity_unobserved();
     test_frozen_and_lockout();
+    test_recovering();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

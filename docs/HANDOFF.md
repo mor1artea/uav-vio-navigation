@@ -16,6 +16,15 @@ numbers in section 3 below are from before the audit; the estimator output did n
 default with mixed results (owner decisions), and `vio_replay --odometry-out`, which writes the
 MAVLink ODOMETRY messages the module would send (offline, checked with pymavlink).
 
+Project completion phase (2026-11-30, same branch): `docs/PROJECT_COMPLETION_PROGRESS.md` (state),
+`docs/FULL_IMPLEMENTATION_AND_FIX_REPORT.md` (what was built and fixed, with numbers),
+`docs/LINUX_VALIDATION_HANDOFF.md` (the next step on the Linux machine; supersedes the checklist above)
+and `docs/REMAINING_BLOCKERS.md`. New: `vio_live` (live application: threaded sources, bounded queues,
+session and TCP stream inputs, identical output to the replay), ODOMETRY over UDP in both tools
+(`--udp`, loopback only unless `--udp-allow-remote`, off unless given), `sim/live_bridge.py` (SITL +
+Gazebo into `vio_live`, never run). Two default changes: frozen camera frames are no longer fused
+(bug B6) and LOST is left only through a new RECOVERING state in which nothing is sent (bug B7).
+
 ## 1. What we have
 
 All offline, on a Linux PC. Nothing runs on the drone or the Pi, nothing has been flown.
@@ -26,14 +35,17 @@ All offline, on a Linux PC. Nothing runs on the drone or the Pi, nothing has bee
 | Synthetic generator, ground renderer | done, reviewed | `tools/gen_synthetic.py`, `tools/render_ground.py` |
 | Front end: camera models, KLT tracker, sky mask | done, reviewed | `src/frontend.cpp`, `src/camera_model.cpp`, `vio_track` |
 | Filter: right-invariant error-state EKF, MSCKF update, landmarks, online td, baro, joint gate, moving origin | done, reviewed | `src/filter.cpp`, `src/msckf.cpp` |
-| Quality monitor (GOOD / DEGRADED / LOST, score, two DEGRADED caps, logged only) | done, reviewed | `src/quality.cpp`, DESIGN.md 11 "Long hover" |
+| Quality monitor (GOOD / DEGRADED / LOST / RECOVERING, score, DEGRADED caps; decides what ODOMETRY sends) | done, reviewed | `src/quality.cpp`, DESIGN.md 11 "Long hover" |
 | Fault injection (`vio_replay --inject`) | done, reviewed | `src/inject.cpp` |
 | IMU gap noise switch (off) | implemented, **not reviewed** | `src/filter.cpp`, DESIGN.md 11 "IMU gap noise" |
 | Accel delay compensation, `gen_synthetic.py --fc-imu` | implemented, **not reviewed** | `src/imu_propagation.cpp`, DESIGN.md 11 "Piece 3" |
 | `sim/`: SITL + Gazebo open-loop recording | written and checked against the sources only; **never run** with Gazebo, `sim/setup.sh` never run | `sim/README.md` |
+| Processing pipeline shared by replay and live, live application `vio_live`, ODOMETRY over UDP | done, tested on synthetic and rendered data; **not run** on SITL or the Pi | `src/pipeline.cpp`, `src/live.cpp`, `src/udp.cpp`, `src/tools/vio_live.cpp` |
+| RECOVERING state, frozen-frame skip | done, tested (fault replays) | `src/quality.cpp`, `src/pipeline.cpp` |
+| `sim/live_bridge.py` (SITL + Gazebo into `vio_live`) | written, tested offline only, **never run** | `sim/live_bridge.py` |
 
-Tests: `ctest` runs 7 (C++ unit tests and `tools/test_metrics.py`); `sim/test_make_session.py` is
-separate. Data used: synthetic sessions, rendered ground images (real KLT tracks on idealised flat
+Tests: `ctest` runs 16 (C++ unit tests, `tools/test_metrics.py`, the UDP, live stream and bridge
+python tests); `sim/test_make_session.py` is separate. Data used: synthetic sessions, rendered ground images (real KLT tracks on idealised flat
 ground), and one real public sequence, EuRoC MH_01_easy (forward camera, indoors, another IMU).
 Everything about our drone's own camera, IMU path, vibration and km-long flights is synthetic only.
 
@@ -49,8 +61,8 @@ Everything about our drone's own camera, IMU path, vibration and km-long flights
 | 6 | Stage 1b: Pi recorder and the converter from recordings to sessions (both not written, spec in RECORDING.md); bench recordings, 2-3 h static IMU recording | Pi + camera + FC on USB + fast SD card |
 | 7 | Calibration: camera model and intrinsics, camera-IMU extrinsics and td, IMU noise (CALIBRATION.md) | the camera mount, an Aprilgrid, Kalibr |
 | 8 | Stage 2: replays of our own flights with ground truth; then the decisions that wait for real data (section 4 below, pixel noise, update stride, td start value, LOST exit rule, E1 limits) | flights, a GNSS logger (not chosen, GROUND_TRUTH.md) |
-| 9 | Stage 2b: closed loop in SITL (our ODOMETRY into EKF3, LOST, failsafes) | MAVLink output code |
-| 10 | Stage 3: the live module (capture, MAVLink I/O, ODOMETRY output), bench without props | Pi + camera + FC; FC parameters applied by the owner |
+| 9 | Stage 2b: closed loop in SITL (our ODOMETRY into EKF3, LOST, failsafes). The ODOMETRY sender and the SITL bridge now exist (open loop first: `LINUX_VALIDATION_HANDOFF.md` part B; EKF3 part C only if approved) | the Linux SITL machine, the team's decision for part C |
+| 10 | Stage 3: the live module on the Pi: camera capture and MAVLink input adapters for `vio_live` (the application, queues and ODOMETRY output exist), bench without props | Pi + camera + FC; FC parameters applied by the owner |
 | 11 | Stage 4: field tests | everything above |
 
 Open owner decisions: firmware 4.6.3 or 4.7.3, MAVLink logging (`LOG_BACKEND_TYPE = 2`), when to add

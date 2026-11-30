@@ -34,8 +34,20 @@ add_library(vio_core
 target_include_directories(vio_core PUBLIC include)
 target_link_libraries(vio_core PUBLIC Eigen3::Eigen yaml-cpp opencv_core opencv_imgproc opencv_video)
 
+find_package(Threads REQUIRED)
+# Pipeline (shared by the replay and the live application), CSV / ODOMETRY output, UDP transport.
+add_library(vio_runtime
+  src/pipeline.cpp
+  src/output.cpp
+  src/udp.cpp
+  src/live.cpp
+)
+target_link_libraries(vio_runtime PUBLIC vio_core opencv_imgcodecs Threads::Threads)
+
 add_executable(vio_replay src/tools/vio_replay.cpp)
-target_link_libraries(vio_replay PRIVATE vio_core opencv_imgcodecs)
+target_link_libraries(vio_replay PRIVATE vio_runtime)
+add_executable(vio_live src/tools/vio_live.cpp)
+target_link_libraries(vio_live PRIVATE vio_runtime)
 
 add_executable(vio_track src/tools/vio_track.cpp)
 target_link_libraries(vio_track PRIVATE vio_core opencv_imgcodecs)
@@ -69,4 +81,19 @@ add_test(NAME mavlink_odometry COMMAND test_mavlink_odometry)
 add_executable(test_iterated_recovery tests/test_iterated_recovery.cpp)
 target_link_libraries(test_iterated_recovery PRIVATE vio_core)
 add_test(NAME iterated_recovery COMMAND test_iterated_recovery)
+add_executable(test_udp_odometry tests/test_udp_odometry.cpp)
+target_link_libraries(test_udp_odometry PRIVATE vio_runtime)
+add_test(NAME udp_odometry COMMAND test_udp_odometry)
+add_executable(test_pipeline tests/test_pipeline.cpp)
+target_link_libraries(test_pipeline PRIVATE vio_runtime)
+add_test(NAME pipeline COMMAND test_pipeline)
+add_executable(test_live tests/test_live.cpp)
+target_link_libraries(test_live PRIVATE vio_runtime)
+add_test(NAME live COMMAND test_live)
+set_tests_properties(live PROPERTIES TIMEOUT 120)
+add_test(NAME live_bridge COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/test_live_bridge.py)
+add_test(NAME udp_end_to_end COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/test_udp_end_to_end.py ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR})
+set_tests_properties(udp_end_to_end PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+add_test(NAME live_stream COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/test_live_stream.py ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR})
+set_tests_properties(live_stream PROPERTIES TIMEOUT 300)
 add_test(NAME metrics COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/test_metrics.py)

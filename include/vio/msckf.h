@@ -139,6 +139,8 @@ public:
 
     // Feature ids that are landmarks: the tracker must not retire them for age.
     std::set<int64_t> landmark_ids(const Filter& filter) const;
+    // MSCKF iterations for the next frames (the iteration guard of vio/pipeline.h), at least 1.
+    void set_iterations(int n) { cfg_.iterations = n < 1 ? 1 : n; }
 
 private:
     using Track = std::map<Timestamp, Eigen::Vector2d>;  // clone key -> pixel

@@ -117,13 +117,39 @@ QualityResult QualityMonitor::update(const FrameSignals& s) {
     good_in_row_ = good_v ? good_in_row_ + 1 : 0;
     clean_in_row_ = clean ? clean_in_row_ + 1 : 0;
     const int K = cfg_.good_frames_to_recover;
+    // Accepted measurements of the motion: visual updates, or a zero-velocity update (still).
+    const bool visual = s.msckf_used > 0 || s.landmark_used > 0 || s.still;
+    auto leave_lost = [&] {  // to GOOD, or DEGRADED while a cap holds
+        state_ = clean_in_row_ >= K ? QualityState::GOOD : QualityState::DEGRADED;
+        restarted_ = false;
+    };
     if (timed_out || v_lost) {
         state_ = QualityState::LOST;
         good_in_row_ = good_v ? 1 : 0;
         clean_in_row_ = clean ? 1 : 0;
     } else if (state_ == QualityState::LOST) {
-        // Left as before; to DEGRADED instead of GOOD while a cap holds.
-        if (good_in_row_ >= K) state_ = clean_in_row_ >= K ? QualityState::GOOD : QualityState::DEGRADED;
+        if (good_in_row_ >= K) {
+            if (cfg_.recovering_min_s > 0) {
+                state_ = QualityState::RECOVERING;
+                rec_since_ = s.t;
+                rec_visual_ = visual ? 1 : 0;
+                rec_sigma_min_ = r.sigma_v;
+            } else {
+                leave_lost();
+            }
+        }
+    } else if (state_ == QualityState::RECOVERING) {
+        if (!good_v) {
+            state_ = QualityState::LOST;
+        } else {
+            rec_visual_ += visual ? 1 : 0;
+            rec_sigma_min_ = std::min(rec_sigma_min_, r.sigma_v);
+            const double min_s = restarted_ ? std::max(cfg_.recovering_min_s, cfg_.recovering_after_restart_s)
+                                            : cfg_.recovering_min_s;
+            if (to_sec(s.t - rec_since_) >= min_s && rec_visual_ >= cfg_.recovering_min_visual_frames &&
+                r.sigma_v <= cfg_.recovering_sigma_growth_max * rec_sigma_min_)
+                leave_lost();
+        }
     } else if (clean_in_row_ >= K) {
         state_ = QualityState::GOOD;
     } else if (state_ == QualityState::GOOD) {
@@ -141,7 +167,8 @@ QualityResult QualityMonitor::update(const FrameSignals& s) {
             r.score = f + static_cast<int>(std::lround((49 - f) * c * m_l));
             break;
         }
-        case QualityState::LOST: r.score = -1; break;
+        case QualityState::LOST:
+        case QualityState::RECOVERING: r.score = -1; break;
     }
     return r;
 }
@@ -150,12 +177,12 @@ OutputDecision decide_output(QualityResult& q, QualityMonitor& monitor, const Ei
                              const QualityConfig& cfg) {
     OutputDecision d;
     const bool usable = C_pos.allFinite() && C_pos.llt().info() == Eigen::Success;
-    if (!usable && q.state != QualityState::LOST) {
+    if (!usable && q.state != QualityState::LOST) {  // RECOVERING included
         monitor.force_lost();
         q.state = QualityState::LOST;
         q.score = -1;
     }
-    if (q.state == QualityState::LOST) return d;
+    if (q.state == QualityState::LOST || q.state == QualityState::RECOVERING) return d;
     d.position_valid = true;
     d.velocity_valid = q.sigma_v <= cfg.vel_sigma_degraded;  // false for NaN
     d.quality = q.score;
