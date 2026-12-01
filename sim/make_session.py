@@ -82,30 +82,81 @@ def read_rows(path, columns):
             cells = line.strip().split(",")
             t.append(int(cells[0]))
             rows.append([float(c) for c in cells[1:1 + columns]])
-    return np.array(t, dtype=np.int64), np.array(rows)
+    values = np.array(rows)
+    if not np.isfinite(values).all():
+        raise ValueError(f"{path}: non-finite measurement")
+    return np.array(t, dtype=np.int64), values
+
+
+class OffsetUnidentifiable(ValueError):
+    """The recorded signals cannot identify a clock offset."""
+
+
+class RotationMismatch(ValueError):
+    """Usable signals fail the gyro/ground-truth correlation gate."""
+
+
+# Numerical floors only. Motion must also pass the unchanged correlation gate.
+MIN_RATE_RMS = 1e-8  # rad/s, after centering
+MIN_SCORE_SPAN = 1e-6  # dimensionless
+MIN_MATCHED_SAMPLES = 10
 
 
 def clock_offset(t_truth, R, t_imu_us, gyro, t_clock_us, sim_clock_ns):
     """Offset [ns] that turns FC time into sim time, and the correlation at that offset. R: truth
     attitude (FRD body in NED), gyro: FRD, so each axis is compared with itself."""
+    arrays = (t_truth, R, t_imu_us, gyro, t_clock_us, sim_clock_ns)
+    if not all(np.isfinite(x).all() for x in arrays):
+        raise ValueError("non-finite clock-alignment input")
+    if (len(t_truth) < MIN_MATCHED_SAMPLES or len(t_imu_us) < MIN_MATCHED_SAMPLES
+            or len(t_clock_us) < 2):
+        raise OffsetUnidentifiable("insufficient samples or clock pairs")
+    if np.any(np.diff(t_truth) <= 0) or np.any(np.diff(t_imu_us) <= 0):
+        raise ValueError("clock alignment requires strictly increasing truth and IMU timestamps")
     coarse = int(np.median(sim_clock_ns - t_clock_us * 1000))
     t0 = t_truth[0]
-    tm, w = body_rates((t_truth - t0) * 1e-9, R)
+    tm, raw_rates = body_rates((t_truth - t0) * 1e-9, R)
     ti = (t_imu_us * 1000 + coarse - t0) * 1e-9
     n = max(1, int(round(0.05 / np.median(np.diff(ti)))))  # 50 ms average against the noise
-    w = smooth(w, max(1, int(round(0.05 / np.median(np.diff(tm))))))
+    nw = min(len(raw_rates), max(1, int(round(0.05 / np.median(np.diff(tm))))))
+    w = smooth(raw_rates, nw)
     keep = (ti > tm[0] + 0.6) & (ti < tm[-1] - 0.6)
-    g = smooth(gyro, n)[keep]
+    if np.count_nonzero(keep) < MIN_MATCHED_SAMPLES:
+        raise OffsetUnidentifiable("insufficient samples in the common time interval")
+    g = smooth(gyro, min(len(gyro), n))[keep]
     ti, g = ti[keep], g - g.mean(axis=0)  # without the mean: gyro bias
+    # Check the unsmoothed rates too: zero padding in smooth() can create artificial motion
+    # at the boundaries of an otherwise constant signal.
+    for name, rates in (("ground truth", raw_rates), ("gyroscope", gyro[keep])):
+        centered = rates - rates.mean(axis=0)
+        if np.linalg.norm(centered) / np.sqrt(centered.size) <= MIN_RATE_RMS:
+            raise OffsetUnidentifiable(f"insufficient rotational excitation in {name}")
+    g_norm = np.linalg.norm(g)
+    if not np.isfinite(g_norm) or g_norm / np.sqrt(g.size) <= MIN_RATE_RMS:
+        raise OffsetUnidentifiable("undefined correlation: gyroscope has no usable centered energy")
     lags = np.arange(-0.5, 0.5, 0.001)
-    score = np.zeros(len(lags))
+    score = np.full(len(lags), np.nan)
     for i, lag in enumerate(lags):
         r = np.stack([np.interp(ti + lag, tm, w[:, k]) for k in range(3)], 1)
         r -= r.mean(axis=0)
-        score[i] = np.sum(r * g) / np.sqrt(np.sum(r * r) * np.sum(g * g) + 1e-30)
-    i = int(np.clip(np.argmax(score), 1, len(lags) - 2))
+        r_norm = np.linalg.norm(r)
+        if r_norm / np.sqrt(r.size) > MIN_RATE_RMS:
+            score[i] = np.sum((r / r_norm) * (g / g_norm))
+    finite = score[np.isfinite(score)]
+    if len(finite) == 0:
+        raise OffsetUnidentifiable("undefined correlation: no usable reference window")
+    if np.ptp(finite) <= MIN_SCORE_SPAN:
+        raise OffsetUnidentifiable("flat correlation objective")
+    i = int(np.nanargmax(score))
+    if not score[i] > 0.8:
+        raise RotationMismatch(f"gyro/GT correlation {score[i]:.4f} (want > 0.8): inconsistent rotational signals")
+    if i == 0 or i == len(lags) - 1 or not np.isfinite(score[i - 1:i + 2]).all():
+        raise OffsetUnidentifiable("correlation peak is at the boundary of the usable search window")
     a, b, c = score[i - 1:i + 2]
-    fine = lags[i] + 0.001 * 0.5 * (a - c) / (a - 2 * b + c - 1e-30)
+    curvature = a - 2 * b + c
+    if curvature == 0:
+        raise OffsetUnidentifiable("flat correlation peak")
+    fine = lags[i] + 0.001 * 0.5 * (a - c) / curvature
     return coarse + int(round(fine * 1e9)), float(score[i])
 
 
@@ -133,14 +184,24 @@ def convert(session):
     t_tr, tr = t_tr[first], tr[first]
 
     # Ground truth: Gazebo ENU world and FLU body to NED world and FRD body.
-    R_enu_flu = quat_to_rot(tr[:, 3:7] / np.linalg.norm(tr[:, 3:7], axis=1)[:, None])
+    norms = np.linalg.norm(tr[:, 3:7], axis=1)
+    if np.any(norms <= 0) or not np.isfinite(norms).all():
+        raise ValueError("invalid ground-truth quaternion norm")
+    R_enu_flu = quat_to_rot(tr[:, 3:7] / norms[:, None])
     p = tr[:, 0:3] @ ENU_TO_NED.T
     R = ENU_TO_NED @ R_enu_flu @ FRD_TO_FLU
     ts = (t_tr - t_tr[0]) * 1e-9
     v = np.stack([np.gradient(p[:, k], ts) for k in range(3)], 1)
 
-    offset, corr = clock_offset(t_tr, R, t_imu, imu[:, 0:3],
-                                t_clk, clk[:, 0].astype(np.int64))
+    try:
+        offset, corr = clock_offset(t_tr, R, t_imu, imu[:, 0:3], t_clk,
+                                    clk[:, 0].astype(np.int64) if len(clk) else t_clk)
+    except OffsetUnidentifiable as exc:
+        print(f"FAIL clock offset unidentifiable: {exc}; no derived files written", file=sys.stderr)
+        return False
+    except RotationMismatch as exc:
+        print(f"FAIL {exc}; no derived files written", file=sys.stderr)
+        return False
     to_sim = lambda t_us: t_us * 1000 + offset
     ti = to_sim(t_imu)
 
@@ -221,7 +282,11 @@ def main():
     ap = argparse.ArgumentParser(description="Convert and check a simulated flight.")
     ap.add_argument("session", help="folder with raw/ and mav0/cam0/data")
     args = ap.parse_args()
-    if not convert(os.path.expanduser(args.session)):
+    try:
+        ok = convert(os.path.expanduser(args.session))
+    except ValueError as exc:
+        sys.exit(f"invalid session input: {exc}")
+    if not ok:
         sys.exit("some checks failed: do not trust numbers from this session")
 
 
