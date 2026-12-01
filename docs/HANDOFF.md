@@ -23,7 +23,7 @@ and `docs/REMAINING_BLOCKERS.md`. New: `vio_live` (live application: threaded so
 session and TCP stream inputs, identical output to the replay), ODOMETRY over UDP in both tools
 (`--udp`, loopback only unless `--udp-allow-remote`, off unless given), `sim/live_bridge.py` (SITL +
 Gazebo into `vio_live`, never run). Two default changes: frozen camera frames are no longer fused
-(bug B6) and LOST is left only through a new RECOVERING state in which nothing is sent (bug B7).
+(bug B6) and LOST is left only through a new RECOVERING state in which ODOMETRY continues with `quality=-1`, NaN position and linear velocity, and unknown covariances (bug B7).
 
 ## 1. What we have
 

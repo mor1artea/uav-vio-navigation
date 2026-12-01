@@ -19,7 +19,7 @@ Evidence files (logs, benchmark tables, scripts) are in the project files under
 | Live operation | none | `vio_live`: one thread per sensor source, bounded queues, a consumer thread that owns the pipeline; session sources (paced) and a TCP stream source ("VS" protocol) | new tool |
 | ODOMETRY transport | file only | `--udp [host:]port` in both tools, loopback only unless `--udp-allow-remote`, off unless given | new option, off |
 | Frozen camera frames | fused into the MSCKF | not fused while the IMU is not still (`filter.frozen_frames: skip`) | yes, only on frozen frames (B6) |
-| Leaving LOST | GOOD after 5 good frames (0.2 s) | through RECOVERING: nothing sent until the state shows it converges (`quality.recovering`) | yes, after every LOST (B7) |
+| Leaving LOST | GOOD after 5 good frames (0.2 s) | through RECOVERING: invalid ODOMETRY until the state shows it converges (`quality.recovering`) | yes, after every LOST (B7) |
 | Iterated update | `iterations` on every frame | optional excitation guard (`filter.iterated_update.guard`) | no: iterations stay 1, guard none |
 | SITL live bridge | none | `sim/live_bridge.py` (SITL only, passive, forwarding off by default) | new, NOT VERIFIED |
 
@@ -141,8 +141,8 @@ sets, `evidence/recovery/`) there were 153 LOST episodes; the first valid output
 velocity error up to 10.1 m/s (3.5 m/s with B6 fixed), and 4413 rows were sent with a valid velocity
 and an error above 1 m/s.
 
-Now: LOST goes to RECOVERING after the same 5 good frames. In RECOVERING nothing is sent (quality -1,
-position and velocity NaN, as in LOST). It returns to LOST at the first failed frame, a velocity sigma
+Now: LOST goes to RECOVERING after the same 5 good frames. In RECOVERING, ODOMETRY continues with quality -1, NaN
+position and linear velocity, and unknown covariances, as in LOST. It returns to LOST at the first failed frame, a velocity sigma
 above the DEGRADED limit, or the LOST conditions. It goes to GOOD (DEGRADED while a cap holds) when all
 of these hold: at least `min_s` (2 s) in RECOVERING, at least `min_visual_frames` (10) frames with an
 accepted visual update or a zero-velocity update, and the velocity sigma at most `max_sigma_growth`
@@ -177,7 +177,7 @@ is made again and no MSCKF track has geometry, the velocity error grows to 4 m/s
 sent it as GOOD. That is limitation S4 (hover without landmarks), now reported instead of hidden.
 
 Tests: `test_quality` `test_recovering` (12 checks): the path GOOD, DEGRADED, LOST, RECOVERING, GOOD;
-nothing sent in RECOVERING; a failed frame back to LOST and a fresh count; sigma above the limit; no
+no valid position or velocity published in RECOVERING; a failed frame back to LOST and a fresh count; sigma above the limit; no
 fused track for 12 s holds it (landmark frames count); a growing sigma holds it; 4 s after a restart,
 and the flag cleared for the next episode; a restart while GOOD forces LOST; an unusable covariance in
 RECOVERING gives LOST; 5 losses in a row each through RECOVERING; `min_s` 0 gives the old behaviour.

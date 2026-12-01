@@ -6,10 +6,13 @@ ArduPilot 4.6.3 accepts (docs/ARDUPILOT_SETUP.md section 3).
 
 usage: check_odometry.py odometry.bin trajectory.csv      (needs: pip install pymavlink)
 """
+import csv
 import sys
 
 import numpy as np
 from pymavlink.dialects.v20 import common as mavlink
+
+from compare_trajectory import read_trajectory
 
 
 def quat_rot(q):
@@ -41,17 +44,19 @@ def main(bin_path, csv_path):
 
 def compare(msgs, csv_path, errors=0):
     """Checks decoded ODOMETRY messages against the CSV rows of the same run; returns the problems."""
-    header = open(csv_path).readline().lstrip("#").strip().split(",")
-    rows = np.genfromtxt(csv_path, delimiter=",", skip_header=1)
-    rows = rows.reshape(-1, len(header))
-    col = {k: i for i, k in enumerate(header)}
+    try:
+        header, parsed = read_trajectory(csv_path)
+    except (OSError, ValueError, ArithmeticError, csv.Error) as exc:
+        print("FAIL", exc)
+        return [str(exc)]
+    rows = np.array([r[1:] for r in parsed], dtype=float)
+    col = {k: i for i, k in enumerate(header[1:])}
     bad = []
     if errors:
         bad.append(f"{errors} frames failed to parse")
     if len(msgs) != len(rows):
         bad.append(f"{len(msgs)} messages for {len(rows)} rows")
     quality_cols = "q_state" in col
-    f32 = lambda x: float(np.float32(x))
     for k, (m, r) in enumerate(zip(msgs, rows)):
         if m.get_type() != "ODOMETRY":
             bad.append(f"message {k}: {m.get_type()}")
@@ -60,8 +65,9 @@ def compare(msgs, csv_path, errors=0):
             bad.append(f"message {k}: frames {m.frame_id}/{m.child_frame_id}, estimator {m.estimator_type}")
         if m.get_srcComponent() != 197:
             bad.append(f"message {k}: component {m.get_srcComponent()}")
-        if m.time_usec != int(r[0]) // 1000:
-            bad.append(f"message {k}: time {m.time_usec} vs {int(r[0]) // 1000}")
+        want_time = parsed[k][0] // 1000
+        if m.time_usec != want_time:
+            bad.append(f"message {k}: time {m.time_usec} vs {want_time}")
         q = np.array(r[[col["q_w"], col["q_x"], col["q_y"], col["q_z"]]])
         if not np.allclose(m.q, q.astype(np.float32), atol=1e-6):
             bad.append(f"message {k}: attitude")

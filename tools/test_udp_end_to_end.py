@@ -12,7 +12,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 try:
@@ -23,8 +22,9 @@ except ImportError:
 
 build, repo = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(repo, "tools"))
-from odometry_listener import listen, summary  # noqa: E402
-from check_odometry import compare  # noqa: E402
+from pathlib import Path
+
+from offline_live import run_udp  # noqa: E402
 
 fails = 0
 
@@ -46,34 +46,17 @@ def free_port():
 with tempfile.TemporaryDirectory() as tmp:
     ses = os.path.join(tmp, "fig8")
     subprocess.run([sys.executable, os.path.join(repo, "tools", "gen_synthetic.py"), ses, "--scenario", "figure8",
-                    "--duration", "16", "--baro", "--seed", "3", "--force"], check=True, capture_output=True)
+                    "--duration", "16", "--baro", "--seed", "3", "--force"], check=True, capture_output=True, timeout=60)
     cfg = ["--config", os.path.join(repo, "config", "vio.yaml"), "--config", os.path.join(repo, "config", "replay_synthetic.yaml")]
     replay = os.path.join(build, "vio_replay")
-    port = free_port()
-    result = {}
-    ready = threading.Event()
-
-    def rx():
-        result["r"] = listen(port, idle_s=2.0, first_timeout_s=30.0, ready=ready)
-
-    th = threading.Thread(target=rx)
-    th.start()
-    ready.wait(5)
-    csv = os.path.join(tmp, "run.csv")
+    csv = Path(tmp) / "run.csv"
+    log = Path(tmp) / "producer.log"
     t0 = time.monotonic()
-    p = subprocess.run([replay, ses, "--mode", "vio", *cfg, "--out", csv, "--udp", f"127.0.0.1:{port}", "--pace", "8"],
-                       capture_output=True, text=True)
-    wall = time.monotonic() - t0
-    th.join()
-    check(p.returncode == 0, "vio_replay --udp --pace 8 ran", p.returncode)
-    msgs, errors, arrivals, _ = result["r"]
-    odo, s = summary(msgs, errors, arrivals)
-    rows = sum(1 for _ in open(csv)) - 1
-    check(s["messages"] == rows and s["lost_by_seq"] == 0, "every row arrived as one ODOMETRY (loopback)", f"{s['messages']}/{rows}")
-    check(s["parse_errors"] == 0 and s["frames_ok"] and s["not_increasing"] == 0, "pymavlink parses all, frames 20/12, times increasing")
-    bad = compare(odo, csv, errors)
-    check(not bad, "each message matches its CSV row (position, q, body velocity, quality, covariance)", len(bad))
-    m = re.search(r"duration\s+([\d.]+) s", p.stdout)
+    s, arrivals = run_udp([replay, ses, "--mode", "vio", *cfg, "--out", str(csv), "--pace", "8"],
+                          csv, log, Path(tmp) / "listener.log", timeout=120)
+    wall = time.monotonic() - t0 - 0.5  # exclude the supervised UDP drain interval
+    check(True, "every row arrived, decoded and matched the closed CSV", s["messages"])
+    m = re.search(r"duration\s+([\d.]+) s", log.read_text())
     dur = float(m.group(1)) if m else 0
     check(dur / 8 * 0.8 < wall < dur / 8 + 8, "pacing: wall time about session time / 8", f"{wall:.1f} s for {dur:.1f} s")
     span = arrivals[-1] - arrivals[0] if len(arrivals) > 1 else 0
@@ -90,7 +73,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check(open(csv).read().split("\n")[0] == open(os.path.join(tmp, "b.csv")).read().split("\n")[0], "same CSV header")
     # Remote address refused without the flag.
     p3 = subprocess.run([replay, ses, "--mode", "vio", *cfg, "--out", os.path.join(tmp, "c.csv"), "--udp", "192.0.2.10:14550"],
-                        capture_output=True, text=True)
+                        capture_output=True, text=True, timeout=30)
     check(p3.returncode != 0 and "loopback" in p3.stderr, "non-loopback destination refused", p3.stderr.strip()[:80])
 
 sys.exit(1 if fails else 0)

@@ -33,10 +33,10 @@ pip install pymavlink     # for the listener and the checks, if not installed
 
 | Thing | Expected on a working setup |
 |---|---|
-| CTest | 16 of 16 pass (`udp_end_to_end` skips without pymavlink; `live_stream` and `metrics` need numpy) |
+| CTest | 17 of 17 pass (`udp_end_to_end` and the UDP cases in `offline_tooling` skip without pymavlink; `live_stream` and `metrics` need numpy) |
 | `vio_live --session S` | the same CSV as `vio_replay S --mode vio` (all columns but `ms_*`) |
-| ODOMETRY | one message per update frame (5 Hz at 30 fps with `update_stride` 6), quality -1 while LOST or RECOVERING |
-| RECOVERING | after every LOST, at least 2 s of good frames before anything is sent again |
+| ODOMETRY | one message per update frame (5 Hz at 30 fps with `update_stride` 6), LOST and RECOVERING still emit packets with `quality=-1`, NaN position and linear velocity, and unknown covariances |
+| RECOVERING | with defaults, valid output resumes after the recovery checks pass (at least 2 s in RECOVERING) |
 
 ## Part B: SIM-backed open loop (no ODOMETRY into SITL)
 
@@ -110,36 +110,31 @@ GOOD.
 
 ### 10. Live replay of the recording (no SITL needed)
 
-```
-build/vio_replay "$S" --mode vio --config config/vio.yaml --config config/replay_sim.yaml --out "$OUT/10_replay.csv" > /dev/null
-python3 tools/odometry_listener.py --port 14590 --csv "$OUT/10_live.csv" > "$OUT/10_listener.txt" &
-build/vio_live --session "$S" --pace realtime --config config/vio.yaml --config config/replay_sim.yaml \
-    --out "$OUT/10_live.csv" --udp 127.0.0.1:14590 2>&1 | tee "$OUT/10_live.log"
-wait
-python3 - "$OUT/10_replay.csv" "$OUT/10_live.csv" <<'EOF' > "$OUT/10_identical.txt"
-import sys, numpy as np
-a, b = sys.argv[1:3]
-h = open(a).readline().lstrip('#').strip().split(',')
-A = np.genfromtxt(a, delimiter=',', skip_header=1, ndmin=2); B = np.genfromtxt(b, delimiter=',', skip_header=1, ndmin=2)
-keep = [i for i, k in enumerate(h) if not k.startswith('ms_')]
-same = A.shape == B.shape and bool(np.all((A[:, keep] == B[:, keep]) | (np.isnan(A[:, keep]) & np.isnan(B[:, keep]))))
-print("identical" if same else f"DIFFERENT {A.shape} {B.shape}")
-EOF
-```
+Use a fresh output directory. Set the deadline above the recording's wall time plus startup.
 
-Expected: `identical`, listener `result ok`, `latency` and `odometry` lines in `10_live.log`. This is
-the first live timing on your CPU with Gazebo images decoded from PNG; it is not Pi timing.
-
-Over TCP, as the bridge will use it:
-
-```
-build/vio_live --listen 5600 --calibration "$S" --config config/vio.yaml --config config/replay_sim.yaml \
-    --out "$OUT/10_stream.csv" > "$OUT/10_stream.log" 2>&1 &
-python3 tools/stream_session.py "$S" --port 5600 --pace 1
-wait
+```bash
+(
+set -e
+build/vio_replay "$S" --mode vio --config config/vio.yaml --config config/replay_sim.yaml \
+    --out "$OUT/10_replay.csv" > "$OUT/10_replay.log" 2>&1
+python3 tools/offline_live.py udp "$S" --live build/vio_live --reference "$OUT/10_replay.csv" \
+    --config config/vio.yaml --config config/replay_sim.yaml --timeout 300 \
+    --out "$OUT/10_live.csv" > "$OUT/10_identical.txt"
+python3 tools/offline_live.py tcp "$S" --live build/vio_live --reference "$OUT/10_replay.csv" \
+    --config config/vio.yaml --config config/replay_sim.yaml --timeout 300 \
+    --out "$OUT/10_stream.csv" > "$OUT/10_stream_identical.txt"
+)
 ```
 
-Then the same identity check with `10_stream.csv`.
+Acceptance requires both commands to exit zero and report `identical` with a nonzero row count.
+Only `vio_live` writes its trajectory CSV. The UDP supervisor binds before it starts the producer
+and checks packets against the closed CSV. See `10_live.udp.log` for the packet check and
+`10_live.log` for latency. The TCP supervisor waits for the bound loopback port, verifies sender
+completion and input counts, and checks the closed CSV against the replay. Both paths have deadlines.
+
+The comparator requires the same ordered schema and increasing integer nanosecond timestamps.
+It accepts matched explicit NaNs, rejects malformed fields and empty trajectories, and excludes
+only `ms_*` values from equality. These are acceptance criteria for the operator's recording.
 
 ### 11. Live bridge, open loop (SITL + Gazebo running; ODOMETRY to a local listener only)
 
@@ -225,7 +220,7 @@ tar czf ~/vio_validation.tgz -C "$(dirname "$OUT")" "$(basename "$OUT")"
 
 ## What to send back
 
-The archive. Items that matter most: `01_ctest.log` (16 of 16), `05_sitl_params.parm`,
+The archive. Items that matter most: `01_ctest.log` (17 of 17), `05_sitl_params.parm`,
 `07_accel_gyro_lag.txt` (the timing question), `08_metrics.txt` and `08_quality_summary.txt`,
 `10_identical.txt` and `10_live.log` (live equals replay on Gazebo data, timing on your CPU),
 `11_*` (the bridge), `12_log_param_readback.txt`, and for part C `13_param_diff.txt`,

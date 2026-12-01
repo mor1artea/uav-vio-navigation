@@ -15,28 +15,49 @@ import time
 from pymavlink.dialects.v20 import common as mavlink
 
 
-def listen(port, host="127.0.0.1", idle_s=3.0, first_timeout_s=30.0, ready=None):
-    """Receives until no datagram came for idle_s (or none at all within first_timeout_s)."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind((host, port))
-    if ready is not None:
-        ready.set()
+def receive(sock, idle_s, first_timeout_s, max_s, producer_done=None):
+    """Read with an absolute deadline. In supervised mode, drain after producer exit."""
     mav = mavlink.MAVLink(None)
     mav.robust_parsing = False
     msgs, raw, arrivals = [], bytearray(), []
-    sock.settimeout(first_timeout_s)
+    now = time.monotonic()
+    deadline = now + max_s
+    quiet = now + first_timeout_s
+    draining = False
     while True:
+        now = time.monotonic()
+        if now >= deadline:
+            raise TimeoutError(f"UDP receiver exceeded {max_s:g} s total deadline")
+        if producer_done is None:
+            stop = quiet
+        elif producer_done.is_set():
+            if not draining:
+                quiet = now + idle_s
+                draining = True
+            stop = quiet
+        else:
+            stop = now + 0.1
+        if now >= stop:
+            break
+        sock.settimeout(min(deadline, stop) - now)
         try:
             data = sock.recv(65536)
         except socket.timeout:
-            break
-        sock.settimeout(idle_s)
-        arrivals.append(time.monotonic())
+            continue
+        now = time.monotonic()
+        quiet = now + idle_s
+        arrivals.append(now)
         raw += data
-        for m in mav.parse_buffer(data) or []:
-            msgs.append(m)
-    sock.close()
+        msgs.extend(mav.parse_buffer(data) or [])
     return msgs, mav.total_receive_errors, arrivals, bytes(raw)
+
+
+def listen(port, host="127.0.0.1", idle_s=3.0, first_timeout_s=30.0, ready=None, max_s=600):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind((host, port))
+        if ready is not None:
+            ready.set()
+        return receive(sock, idle_s, first_timeout_s, max_s)
 
 
 def summary(msgs, errors, arrivals):
@@ -63,10 +84,17 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--idle", type=float, default=3.0, help="stop after this long without a message, s")
     ap.add_argument("--first-timeout", type=float, default=60.0)
-    ap.add_argument("--csv", help="check against the CSV of the same run")
+    ap.add_argument("--max-seconds", type=float, default=600, help="absolute receive deadline")
+    ap.add_argument("--csv", help="check against an already closed CSV (use offline_live.py for concurrent runs)")
     ap.add_argument("--save", help="write the received bytes to this file")
     a = ap.parse_args()
-    msgs, errors, arrivals, raw = listen(a.port, a.host, a.idle, a.first_timeout)
+    if not all(0 < t < float("inf") for t in (a.idle, a.first_timeout, a.max_seconds)):
+        ap.error("receive timeouts must be positive and finite")
+    try:
+        msgs, errors, arrivals, raw = listen(a.port, a.host, a.idle, a.first_timeout, max_s=a.max_seconds)
+    except (OSError, mavlink.MAVError) as exc:
+        print(f"result              FAIL: {exc}", file=sys.stderr)
+        return 1
     odo, s = summary(msgs, errors, arrivals)
     for k, v in s.items():
         print(f"{k:18s} {v:.3f}" if isinstance(v, float) else f"{k:18s} {v}")
