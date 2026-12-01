@@ -11,13 +11,18 @@
 
 Estimate:     CSV "timestamp_ns,px,py,pz,qw,qx,qy,qz" (vio_replay output)
 Ground truth: a session folder (mav0/state_groundtruth_estimate0/data.csv) or a CSV with the same
-              first 8 columns. Ground truth is interpolated at the estimate time stamps.
+              first 8 columns. Measured ground truth must cover eligible estimate stamps.
+              Interpolation is reported against the optional dataset-specific gap limit.
+              Flagged invalid estimate rows are excluded by default. Use --include-invalid for
+              internal diagnostics. Relative ATE, RPE, loop closure and hover drift require
+              a sequence without validity exclusions.
 
 Example:
   tools/metrics.py trajectory.csv ~/datasets/synthetic/fig8
 """
 
 import argparse
+import csv
 import json
 import os
 import sys
@@ -51,9 +56,67 @@ def load_trajectory(path):
             rows.append([float(c) for c in cells[1:8]])
     if not rows:
         sys.exit(f"error: no data in {path}")
-    rows = np.array(rows)
-    q = rows[:, 3:7]
-    return np.array(t, dtype=np.int64), rows[:, 0:3], q / np.linalg.norm(q, axis=1)[:, None]
+    return checked_trajectory(t, rows, path)
+
+
+def checked_trajectory(t, rows, path):
+    t = np.asarray(t, dtype=np.int64)
+    rows = np.asarray(rows, dtype=float)
+    if rows.shape != (len(t), 7) or not np.isfinite(rows).all():
+        raise ValueError(f"{path}: missing or non-finite pose values")
+    norms = np.linalg.norm(rows[:, 3:7], axis=1)
+    if np.any(norms == 0) or not np.isfinite(norms).all() or np.any(t[1:] <= t[:-1]):
+        raise ValueError(f"{path}: invalid quaternion or non-increasing timestamps")
+    return t, rows[:, :3], rows[:, 3:7] / norms[:, None]
+
+
+def load_navigation_estimate(path, include_invalid=False):
+    """Read pose availability independently of quality state. Legacy CSVs have no validity flag."""
+    with open(path, newline="") as source:
+        reader = csv.reader(source)
+        header = next(reader, [])
+        if "q_state" not in header and "q_pos_valid" not in header:
+            estimate = load_trajectory(path)
+            return estimate, {"rows": len(estimate[0]), "excluded_invalid": 0, "policy": "unflagged"}
+        if "q_pos_valid" not in header or len(set(header)) != len(header):
+            raise ValueError(f"{path}: missing or ambiguous position validity column")
+
+        col = header.index("q_pos_valid")
+        t, poses, invalid = [], [], 0
+        previous = None
+        for row in reader:
+            if len(row) != len(header) or row[col] not in ("0", "1"):
+                raise ValueError(f"{path}: invalid row width or position validity")
+            stamp = int(row[0])
+            if previous is not None and stamp <= previous:
+                raise ValueError(f"{path}: non-increasing timestamps")
+            previous = stamp
+            if row[col] == "0":
+                invalid += 1
+                if not include_invalid:
+                    continue
+            t.append(stamp)
+            poses.append(row[1:8])
+    if len(t) < 2:
+        raise ValueError(f"{path}: need at least two eligible poses ({invalid} marked invalid)")
+    excluded = 0 if include_invalid else invalid
+    return checked_trajectory(t, poses, path), {
+        "rows": len(t) + excluded, "excluded_invalid": excluded,
+        "policy": "internal diagnostic" if include_invalid else "position-valid only",
+    }
+
+
+def require_truth_coverage(est, gt, max_gap_ms=None):
+    """Require measured GT to bracket every scored timestamp. Optional gap bound is dataset-specific."""
+    t = est[0]
+    g = gt[0]
+    if len(g) < 2 or t[0] < g[0] or t[-1] > g[-1]:
+        raise ValueError("ground truth does not cover every eligible estimate")
+    if max_gap_ms is not None:
+        right = np.clip(np.searchsorted(g, t), 1, len(g) - 1)
+        interpolated = (g[right] != t) & (g[right - 1] != t)
+        if np.any((g[right] - g[right - 1])[interpolated] > max_gap_ms * 1e6):
+            raise ValueError("ground truth interpolation would cross a gap above the specified limit")
 
 
 def quat_to_rot(q):
@@ -162,14 +225,14 @@ def grade(name, value):
     return "excellent" if value < excellent else "satisfactory" if value < satisfactory else "FAIL"
 
 
-def evaluate(est, gt, rpe_length=100.0, hover=None):
+def evaluate(est, gt, rpe_length=100.0, hover=None, continuous=True):
     t, p_e, R_e, p_g, R_g = associate(est, gt)
     length = path_length(p_g)
     nav = ate_navigation(p_e, p_g)
     ali = ate_aligned(p_e, p_g)
-    r = rpe(p_e, R_e, p_g, R_g, rpe_length)
+    r = rpe(p_e, R_e, p_g, R_g, rpe_length) if continuous else np.array([])
     # A route counts as closed if it ends near its start and is long enough to mean something.
-    closed = length >= 100.0 and np.linalg.norm(p_g[-1] - p_g[0]) < max(2.0, 0.01 * length)
+    closed = continuous and length >= 100.0 and np.linalg.norm(p_g[-1] - p_g[0]) < max(2.0, 0.01 * length)
     res = {
         "poses": int(len(t)),
         "duration_s": float((t[-1] - t[0]) * 1e-9),
@@ -185,9 +248,11 @@ def evaluate(est, gt, rpe_length=100.0, hover=None):
         "rpe_max_pct": float(r.max()) if len(r) else None,
         "loop_closure_pct": float(loop_closure(p_e, p_g)) if closed else None,
     }
-    if length > 0:
+    if continuous and length > 0:
         res["ate_rmse_pct"] = 100.0 * res["ate_rmse_m"] / length
         res["ate_max_pct"] = 100.0 * res["ate_max_m"] / length
+    if hover is not None and not continuous:
+        raise ValueError("hover drift requires a continuous trajectory without excluded outputs")
     if hover is not None:
         res["hover_drift_m_per_min"], res["hover_max_dev_m"] = hover_drift(t, p_e, p_g, *hover)
     return res
@@ -222,10 +287,22 @@ def main():
     ap.add_argument("--hover", type=float, nargs=2, metavar=("START", "END"),
                     help="hover window in seconds from the start of the estimate")
     ap.add_argument("--json", help="also write the results to this JSON file")
+    ap.add_argument("--include-invalid", action="store_true", help="score internal estimates diagnostically, including invalid outputs")
+    ap.add_argument("--max-gt-gap-ms", type=float, help="refuse interpolation across a larger ground-truth interval")
     args = ap.parse_args()
-
-    res = evaluate(load_trajectory(args.estimate), load_trajectory(args.ground_truth),
-                   args.rpe_length, args.hover)
+    if args.max_gt_gap_ms is not None and not 0 < args.max_gt_gap_ms < float("inf"):
+        ap.error("maximum ground-truth gap must be positive and finite")
+    try:
+        estimate, availability = load_navigation_estimate(args.estimate, args.include_invalid)
+        gt = load_trajectory(args.ground_truth)
+        require_truth_coverage(estimate, gt, args.max_gt_gap_ms)
+        res = evaluate(estimate, gt, args.rpe_length, args.hover,
+                       continuous=availability["excluded_invalid"] == 0)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"error: {exc}")
+    res["availability"] = availability
+    print(f"  availability: {availability['policy']}; {availability['excluded_invalid']} invalid excluded "
+          f"of {availability['rows']} rows")
     print_report(res)
     if args.json:
         with open(args.json, "w") as f:

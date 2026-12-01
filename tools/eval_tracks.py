@@ -122,6 +122,19 @@ def correctness(t, ids, uv, session, window=0, min_len=5):
     return np.array(rms), no_parallax
 
 
+def track_retention(attempted, tracked):
+    """Describe tracking counts and the conditional retention of attempted features."""
+    if (len(attempted) == 0 or not np.isfinite(attempted).all() or not np.isfinite(tracked).all()
+            or np.any(attempted < 0) or np.any(tracked < 0) or np.any(tracked > attempted)):
+        raise ValueError("invalid tracker counts")
+    has = attempted > 0
+    return {
+        "attempted": int(attempted.sum()), "tracked": int(tracked.sum()),
+        "frames_with_attempts": int(has.sum()), "frames": len(attempted),
+        "mean_ratio": float(np.mean(tracked[has] / attempted[has])) if has.any() else None,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="Front end evaluation of vio_track output.")
     ap.add_argument("features", help="features.csv from vio_track")
@@ -147,9 +160,15 @@ def main():
     print(f"frames {len(s)}, features per frame {c('total').mean():.1f}, tracks {len(lengths)}")
     print(f"  track length [frames]   median {np.median(tracked):.0f}, p90 {np.percentile(tracked, 90):.0f}, "
           f">= 10 frames {np.mean(tracked >= 10) * 100:.0f} % (tracks seen in 2+ frames)")
-    print(f"  success rate            {np.mean(c('tracked')[has] / att[has]):.3f}  "
+    retention = track_retention(att, c("tracked"))
+    ratio = retention["mean_ratio"]
+    ratio_text = f"{ratio:.3f}" if ratio is not None else "n/a"
+    print(f"  success rate            {ratio_text}  "
           f"(lost per frame: KLT {c('lost_klt').mean():.2f}, forward-backward {c('lost_fb').mean():.2f}, "
           f"mask/border {c('lost_mask').mean():.2f})")
+    print(f"  retention population   {retention['tracked']}/{retention['attempted']} tracks, "
+          f"{retention['frames_with_attempts']}/{retention['frames']} frames with attempts")
+    print("  retention describes attempted tracks; estimation accuracy requires pose ground truth")
     print(f"  forward-backward [px]   median {np.median(c('fb_median')[has]):.3f}, p90 {np.median(c('fb_p90')[has]):.3f}")
     print(f"  tracked - predicted     median {np.median(c('pred_median')[has]):.2f} px "
           f"(gyro on: motion the gyro did not explain; off: the whole image motion)")

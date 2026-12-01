@@ -5,6 +5,9 @@ import math
 import os
 import sys
 import unittest
+from pathlib import Path
+import subprocess
+import tempfile
 
 import numpy as np
 
@@ -55,6 +58,53 @@ class MetricsTest(unittest.TestCase):
         expected_max = 2 * 100.0 * 2 * math.sin(math.radians(1))  # far side of the circle, 200 m away
         self.assertAlmostEqual(r["ate_max_m"], expected_max, delta=0.05)
         self.assertLess(r["ate_aligned_rmse_m"], 1e-6)
+
+    def test_conditional_retention_is_not_pose_accuracy(self):
+        from eval_tracks import track_retention
+        old = track_retention(np.array([150]), np.array([23]))
+        new = track_retention(np.array([25]), np.array([23]))
+        self.assertGreater(new["mean_ratio"], old["mean_ratio"])
+        self.assertEqual(new["tracked"], old["tracked"])
+        self.assertNotIn("accuracy", new)
+
+    def test_position_availability_is_separate_from_quality_and_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "est.csv"
+            p.write_text("#t,px,py,pz,qw,qx,qy,qz,q_state,q_pos_valid\n"
+                         "1,0,0,0,1,0,0,0,1,1\n2,1000,0,0,1,0,0,0,2,0\n"
+                         "3,2,0,0,1,0,0,0,0,1\n")
+            estimate, info = metrics.load_navigation_estimate(p)
+            raw, raw_info = metrics.load_navigation_estimate(p, include_invalid=True)
+            np.testing.assert_array_equal(estimate[0], [1, 3])
+            self.assertEqual(info["excluded_invalid"], 1)
+            self.assertEqual(raw_info["policy"], "internal diagnostic")
+            self.assertEqual(raw[1][1, 0], 1000)
+            result = metrics.evaluate(estimate, estimate, continuous=False)
+            self.assertEqual(result["ate_rmse_m"], 0)
+            self.assertNotIn("ate_rmse_pct", result)
+            self.assertEqual(result["rpe_segments"], 0)
+
+    def test_missing_invalid_or_uncovered_gt_cannot_score(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            est, gt = root / "est.csv", root / "truth.csv"
+            est.write_text("1,0,0,0,1,0,0,0\n2,1,0,0,1,0,0,0\n")
+            report = root / "report.json"
+            for rows in (None, "", "1,nan,0,0,1,0,0,0\n2,1,0,0,1,0,0,0\n",
+                         "1,0,0,0,1,0,0,0\n", "2,0,0,0,1,0,0,0\n3,1,0,0,1,0,0,0\n"):
+                if rows is not None:
+                    gt.write_text(rows)
+                cmd = [sys.executable, metrics.__file__, str(est), str(gt), "--json", str(report)]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse(report.exists())
+
+    def test_ground_truth_gap_limit(self):
+        est = circle(n=4)
+        gt = tuple(v[[0, 3]] for v in est)
+        with self.assertRaisesRegex(ValueError, "cross a gap"):
+            metrics.require_truth_coverage(est, gt, max_gap_ms=50)
+        metrics.require_truth_coverage(est, gt, max_gap_ms=150)
 
     def test_scale_tool_sees_a_scaled_closed_loop(self):
         # tools/scale.py: a circle 3 % too large in a rotated, shifted frame closes like the true one,
