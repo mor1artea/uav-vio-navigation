@@ -1,0 +1,30 @@
+Excluded from static copy: model.sdf: gz-sim-joint-state-publisher-system
+Excluded from static copy: model.sdf: gz-sim-lift-drag-system
+Excluded from static copy: model.sdf: gz-sim-lift-drag-system
+Excluded from static copy: model.sdf: gz-sim-lift-drag-system
+Excluded from static copy: model.sdf: gz-sim-lift-drag-system
+Excluded from static copy: model.sdf: gz-sim-lift-drag-system
+Excluded from static copy: model.sdf: gz-sim-lift-drag-system
+Excluded from static copy: model.sdf: gz-sim-lift-drag-system
+Excluded from static copy: model.sdf: gz-sim-lift-drag-system
+Excluded from static copy: model.sdf: gz-sim-apply-joint-force-system
+Excluded from static copy: model.sdf: gz-sim-apply-joint-force-system
+Excluded from static copy: model.sdf: gz-sim-apply-joint-force-system
+Excluded from static copy: model.sdf: gz-sim-apply-joint-force-system
+Excluded from static copy: model.sdf: ArduPilotPlugin
+Excluded from static copy: model.sdf: gz-sim-odometry-publisher-system
+model://vio_ground -> /out/static/models/vio_ground
+model://vio_ground/textures/tile_0_0.png -> /out/static/models/vio_ground/textures/tile_0_0.png
+model://vio_ground/textures/tile_1_0.png -> /out/static/models/vio_ground/textures/tile_1_0.png
+model://vio_ground/textures/tile_0_1.png -> /out/static/models/vio_ground/textures/tile_0_1.png
+model://vio_ground/textures/tile_1_1.png -> /out/static/models/vio_ground/textures/tile_1_1.png
+model://vio_iris -> /out/static/models/vio_iris
+model://vio_iris_body -> /out/static/models/vio_iris_body
+model://iris_with_standoffs/meshes/iris_collision.stl -> /opt/uav-vio-sim/ardupilot_gazebo/models/iris_with_standoffs/meshes/iris_collision.stl
+model://iris_with_standoffs/meshes/iris.dae -> /opt/uav-vio-sim/ardupilot_gazebo/models/iris_with_standoffs/meshes/iris.dae
+model://iris_with_standoffs/meshes/iris_prop_ccw.dae -> /opt/uav-vio-sim/ardupilot_gazebo/models/iris_with_standoffs/meshes/iris_prop_ccw.dae
+model://iris_with_standoffs/meshes/iris_prop_ccw.dae -> /opt/uav-vio-sim/ardupilot_gazebo/models/iris_with_standoffs/meshes/iris_prop_ccw.dae
+model://iris_with_standoffs/meshes/iris_prop_cw.dae -> /opt/uav-vio-sim/ardupilot_gazebo/models/iris_with_standoffs/meshes/iris_prop_cw.dae
+model://iris_with_standoffs/meshes/iris_prop_cw.dae -> /opt/uav-vio-sim/ardupilot_gazebo/models/iris_with_standoffs/meshes/iris_prop_cw.dae
+PASS: 4 ground tiles referenced
+PASS: 4 SDF documents and referenced scene resources

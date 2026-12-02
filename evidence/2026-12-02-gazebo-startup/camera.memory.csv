@@ -1,0 +1,10 @@
+seconds,phase,gazebo_tree_rss_kib,container_memory_bytes,gpu_index,vram_used_mib,vram_total_mib
+0,baseline,n/a,11661312,0,3,4096
+0,running,3468,19877888,0,3,4096
+1,running,128424,188055552,0,3,4096
+2,running,128436,187756544,0,3,4096
+3,running,987084,277598208,0,83,4096
+4,running,986816,277225472,0,83,4096
+5,running,986816,277311488,0,83,4096
+6,running,986816,277438464,0,83,4096
+7,running,987844,277241856,0,83,4096

@@ -1,0 +1,13 @@
+https://github.com/mor1artea/uav-vio-navigation.git
+## fix/tracker-validation-tools
+aa808129cc3b6527cfe89a1e2414a99737d2fca7
+66002da602d3b7b7fc20388a28a1ef3ef688d353c30961ca4d8d183e6d1a9e25  $HOME/visual/uav-vio-navigation-tracker-validation/sim/make_world.py
+e6b2a3de1aa27267078f764d5ea8c9af3ac446913c70f0a7934f73d6d5333dbf  $HOME/visual/uav-vio-navigation-sim/docker-lab/runtime/in-container.sh
+388575968214597f7d6849493a5dc1cfb100f6adf48ff745dde7088ed2fd14e0  $HOME/visual/uav-vio-navigation-sim/docker-lab/runtime/static-world.py
+319591be5383c66c3f43d46e6ba0d01fa92f23592e8b451eb22ac82ac959a1c8  $HOME/visual/uav-vio-navigation-sim/docker-lab/runtime/measure-scene.sh
+cfedcb16b845af4ade5dc09015be7ebcd6aa343b2a28a66bbdcd2a090f47e3b9  $HOME/visual/uav-vio-navigation-sim/docker-lab/runtime/frame-check.py
+1822db8798ac9a58170536b616f20ce5e4318bc9347a1b67641ea4f174db4e8d  static/world.sdf
+4a8d8abb952cf445b136f01f00511cabd4e52a06f9895fce8c4c8fd254e0144d  static/camera.yaml
+6d92e2aae8c9e39bf2c0747470179ac50175936c0c479a24f83642f6e9cdbb95  static/models/vio_iris/model.sdf
+1588c0488198714c22b2e70eec2c88a69e0c5783c477047e1128ce15c817a45a  static/models/vio_iris_body/model.sdf
+8ace2f5a09fe54f8a3816734ea097880206491db3bd70286627bc4b6d1579d62  static/models/vio_ground/model.sdf

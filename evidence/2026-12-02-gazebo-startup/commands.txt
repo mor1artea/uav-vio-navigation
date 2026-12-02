@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euxo pipefail
+root=$HOME/visual
+lab=$root/uav-vio-navigation-sim
+out=$lab/simulation-startup-evidence
+repo=$root/uav-vio-navigation-tracker-validation
+runtime=$lab/docker-lab/runtime
+image=uav-vio-lab:gRGFWWYi
+expected=sha256:0c2f381163995f037e4f9561a044277f46f419af809ba9f10aa04ac743f54d4e
+test "$(git -C "$repo" rev-parse HEAD)" = aa808129cc3b6527cfe89a1e2414a99737d2fca7
+test -z "$(git -C "$repo" status --porcelain)"
+actual=$(docker image inspect "$image" --format '{{.Id}}')
+test "$actual" = "$expected"
+printf 'verified_image=%s\n' "$actual"
+name="vio-static-smoke-$(date +%s)-$$"
+run_rc=0
+docker run --name "$name" --pull=never --network none --gpus all \
+    --user "$(id -u):$(id -g)" -e HOME=/tmp -e NVIDIA_DRIVER_CAPABILITIES=all \
+    --mount "type=bind,source=$repo,target=/src,readonly" \
+    --mount "type=bind,source=$runtime,target=/runtime,readonly" \
+    --mount "type=bind,source=$out,target=/out" \
+    "$actual" bash /runtime/in-container.sh small || run_rc=$?
+docker inspect "$name" --format '{{json .State}}' || true
+docker rm "$name" || true
+printf 'docker_run_exit=%s\n' "$run_rc"
+exit "$run_rc"
