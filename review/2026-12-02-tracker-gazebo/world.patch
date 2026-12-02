@@ -1,0 +1,13 @@
+diff --git a/sim/make_world.py b/sim/make_world.py
+index 5f04c27..a460323 100755
+--- a/sim/make_world.py
++++ b/sim/make_world.py
+@@ -118,6 +118,8 @@ def camera_sensor(lens):
+           <horizontal_fov>{hfov}</horizontal_fov>
+           <image><width>{WIDTH}</width><height>{HEIGHT}</height><format>R8G8B8</format></image>
+           <clip><near>0.1</near><far>3000</far></clip>
++          <!-- Camera model: 0.007 of full scale is roughly 1.8 levels at 8 bits. -->
++          <noise><type>gaussian</type><mean>0</mean><stddev>0.007</stddev></noise>
+           {extra}
+         </camera>
+         <always_on>1</always_on>

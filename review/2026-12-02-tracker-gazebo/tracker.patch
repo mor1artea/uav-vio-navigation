@@ -1,0 +1,239 @@
+diff --git a/config/vio.yaml b/config/vio.yaml
+index 71de29d..58b74f5 100644
+--- a/config/vio.yaml
++++ b/config/vio.yaml
+@@ -78,6 +78,7 @@ tracker:
+   grid: [8, 6]                   # cells, features are spread over the image
+   min_distance_px: 15
+   klt_window_px: 21
++  klt_min_eig: 1.0e-4             # OpenCV LK default. Also screens refill candidates.
+   klt_pyramid_levels: 3
+   forward_backward_max_px: 1.0
+   gyro_prediction: true
+@@ -191,7 +192,7 @@ quality:
+   enabled: true
+   lost_after_bad_s: 2.0          # no good frames for this long -> LOST
+   min_tracks: 30                 # features in the frame
+-  min_tracked_ratio: 0.5         # forward-backward check pass rate (only when the tracker runs)
++  min_tracked_ratio: 0.5         # survives LK status, FB, mask and track aging (before refill)
+   min_grid_cells: 12             # cells with at least one feature (tracker.grid)
+   min_inlier_ratio: 0.6          # MSCKF tracks used / (used + chi2 rejected)
+   min_tracks_for_ratio: 10       # fewer tracks in the update: the ratio above is not checked
+@@ -201,7 +202,7 @@ quality:
+   max_speed_m_s: 25.0            # anything faster is treated as a filter error
+   lost_velocity_sigma_m_s: 2.0   # LOST above this; DEGRADED above output.velocity_nan_sigma_factor x viso_vel_m_nse
+   good_frames_to_recover: 5      # good update frames in a row to leave LOST (into RECOVERING)
+-  recovering:                    # after LOST nothing is sent until the state has shown it converges
++  recovering:                    # LOST/RECOVERING emit quality -1, NaN position and linear velocity
+     min_s: 2.0                   # (quality.h). Leaves to GOOD after min_s with every frame good, at least
+     after_restart_min_s: 4.0     # min_visual_frames frames with an accepted visual (or zero-velocity)
+     min_visual_frames: 10        # update, and the velocity sigma at most max_sigma_growth x its lowest
+diff --git a/include/vio/frontend.h b/include/vio/frontend.h
+index 632fc7e..8d4f37f 100644
+--- a/include/vio/frontend.h
++++ b/include/vio/frontend.h
+@@ -92,6 +92,7 @@ struct TrackerConfig {
+     int grid_cols = 8, grid_rows = 6;
+     double min_distance_px = 15;
+     int klt_window_px = 21;
++    double klt_min_eig = 1e-4;
+     int klt_pyramid_levels = 3;     // levels including the full image
+     double forward_backward_max_px = 1.0;
+     bool gyro_prediction = true;
+@@ -116,6 +117,7 @@ struct FrameStats {
+     int attempted = 0;      // features from the previous frame
+     int tracked = 0;        // passed KLT, forward-backward check and mask
+     int lost_klt = 0, lost_fb = 0, lost_mask = 0;
++    int rejected_weak = 0;
+     int retired = 0;        // dropped for age (max_track_age)
+     int added = 0, total = 0;
+     double fb_median = 0, fb_p90 = 0;   // forward-backward error of the KLT successes, px
+@@ -140,7 +142,7 @@ public:
+     void set_keep(const std::set<int64_t>& ids) { keep_ = ids; }
+ 
+ private:
+-    void refill(const cv::Mat& img, const cv::Mat& mask, FrameStats& st);
++    void refill(const cv::Mat& img, const cv::Mat& mask, const std::vector<cv::Mat>& pyramid, FrameStats& st);
+     int cell_of(const cv::Point2f& p) const;
+ 
+     const Camera& cam_;
+diff --git a/include/vio/quality.h b/include/vio/quality.h
+index f8d1d78..d737a2d 100644
+--- a/include/vio/quality.h
++++ b/include/vio/quality.h
+@@ -78,7 +78,7 @@ struct QualityConfig {
+     double lost_after_bad_s = 2.0;
+     int min_features = 30;           // quality.min_tracks
+     int min_grid_cells = 12;
+-    double min_tracked_ratio = 0.5;  // tracker forward-backward pass rate
++    double min_tracked_ratio = 0.5;  // fraction surviving LK status, FB, mask and track aging
+     double min_inlier_ratio = 0.6;   // MSCKF: used / (used + chi2 rejected)
+     int min_tracks_for_ratio = 10;   // fewer tracks in the update: the ratio is not checked
+     double imu_rate_min_hz = 150;
+diff --git a/src/config.cpp b/src/config.cpp
+index 1939c81..d4242f8 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1,6 +1,7 @@
+ #include "vio/config.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <stdexcept>
+ 
+ namespace vio {
+@@ -121,6 +122,9 @@ TrackerConfig tracker_config(const YAML::Node& y) {
+         }
+         c.min_distance_px = t["min_distance_px"].as<double>(c.min_distance_px);
+         c.klt_window_px = t["klt_window_px"].as<int>(c.klt_window_px);
++        c.klt_min_eig = t["klt_min_eig"].as<double>(c.klt_min_eig);
++        if (!std::isfinite(c.klt_min_eig) || c.klt_min_eig <= 0)
++            throw std::runtime_error("tracker.klt_min_eig must be positive and finite");
+         c.klt_pyramid_levels = t["klt_pyramid_levels"].as<int>(c.klt_pyramid_levels);
+         c.forward_backward_max_px = t["forward_backward_max_px"].as<double>(c.forward_backward_max_px);
+         c.gyro_prediction = t["gyro_prediction"].as<bool>(c.gyro_prediction);
+diff --git a/src/frontend.cpp b/src/frontend.cpp
+index 72f591d..9fa036b 100644
+--- a/src/frontend.cpp
++++ b/src/frontend.cpp
+@@ -205,9 +205,9 @@ FrameStats Tracker::process(const FrameInput& in) {
+         std::vector<float> err;
+         std::vector<cv::Point2f> cur = pred, back = pts_;
+         cv::calcOpticalFlowPyrLK(prev_pyr_, pyr, pts_, cur, ok_fwd, err, win, max_level, crit,
+-                                 cv::OPTFLOW_USE_INITIAL_FLOW);
++                                 cv::OPTFLOW_USE_INITIAL_FLOW, cfg_.klt_min_eig);
+         cv::calcOpticalFlowPyrLK(pyr, prev_pyr_, cur, back, ok_bwd, err, win, max_level, crit,
+-                                 cv::OPTFLOW_USE_INITIAL_FLOW);
++                                 cv::OPTFLOW_USE_INITIAL_FLOW, cfg_.klt_min_eig);
+ 
+         std::vector<cv::Point2f> kept_pts;
+         std::vector<FeatureObs> kept;
+@@ -246,7 +246,7 @@ FrameStats Tracker::process(const FrameInput& in) {
+ 
+     // 6. Refill.
+     const auto t_detect = clock::now();
+-    refill(img, mask, st);
++    refill(img, mask, pyr, st);
+     st.ms_detect = ms_since(t_detect);
+ 
+     prev_pyr_ = std::move(pyr);
+@@ -255,7 +255,7 @@ FrameStats Tracker::process(const FrameInput& in) {
+     return st;
+ }
+ 
+-void Tracker::refill(const cv::Mat& img, const cv::Mat& mask, FrameStats& st) {
++void Tracker::refill(const cv::Mat& img, const cv::Mat& mask, const std::vector<cv::Mat>& pyramid, FrameStats& st) {
+     const int n_cells = cfg_.grid_cols * cfg_.grid_rows;
+     std::vector<int> count(n_cells, 0);
+     for (const auto& p : pts_) ++count[cell_of(p)];
+@@ -293,6 +293,23 @@ void Tracker::refill(const cv::Mat& img, const cv::Mat& mask, FrameStats& st) {
+         cv::goodFeaturesToTrack(half, corners, 4 * cfg_.max_features, 0.01,
+                                 cfg_.min_distance_px / 2, half_mask, 3);
+         for (auto& p : corners) p *= 2.0f;
++        if (!corners.empty()) {
++            auto same = corners;
++            std::vector<uint8_t> valid;
++            std::vector<float> eigenvalues;
++            const cv::Size win(cfg_.klt_window_px, cfg_.klt_window_px);
++            const cv::TermCriteria crit(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
++            cv::calcOpticalFlowPyrLK(pyramid, pyramid, corners, same, valid, eigenvalues, win, 0, crit,
++                                     cv::OPTFLOW_USE_INITIAL_FLOW | cv::OPTFLOW_LK_GET_MIN_EIGENVALS, 0);
++            size_t kept = 0;
++            for (size_t i = 0; i < corners.size(); ++i) {
++                if (valid[i] && eigenvalues[i] >= cfg_.klt_min_eig)
++                    corners[kept++] = corners[i];
++                else
++                    ++st.rejected_weak;
++            }
++            corners.resize(kept);
++        }
+         // Fill level by level: first every cell up to 1 feature, then up to 2, ... so the strong
+         // corners of one cell cannot use up the budget while another cell stays empty.
+         std::vector<bool> taken(corners.size(), false);
+diff --git a/src/tools/vio_track.cpp b/src/tools/vio_track.cpp
+index 7247777..9fed737 100644
+--- a/src/tools/vio_track.cpp
++++ b/src/tools/vio_track.cpp
+@@ -38,12 +38,12 @@ void write_stats_row(std::ofstream& out, const vio::FrameStats& s) {
+     char buf[512];
+     std::snprintf(buf, sizeof(buf),
+                   "%lld,%d,%d,%d,%d,%d,%d,%d,%.4f,%.4f,%.4f,%d,%d,%.4f,%.4f,%.2f,%.2f,%.2f,%.5f,%.3f,%.3f,"
+-                  "%.3f,%.3f\n",
++                  "%.3f,%.3f,%d\n",
+                   static_cast<long long>(s.t), s.attempted, s.tracked, s.lost_klt, s.lost_fb,
+                   s.lost_mask, s.added, s.total, s.fb_median, s.fb_p90, s.pred_median, s.cells_usable,
+                   s.cells_occupied, s.max_cell_share, s.usable_fraction, s.image.brightness,
+                   s.image.contrast, s.image.blur, s.image.saturated, s.ms_prepare, s.ms_track,
+-                  s.ms_detect, s.ms_total);
++                  s.ms_detect, s.ms_total, s.rejected_weak);
+     out << buf;
+ }
+ 
+@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
+     if (stats.is_open())
+         stats << "#timestamp [ns],attempted,tracked,lost_klt,lost_fb,lost_mask,added,total,fb_median,"
+                  "fb_p90,pred_median,cells_usable,cells_occupied,max_cell_share,usable_fraction,brightness,"
+-                 "contrast,blur,saturated,ms_prepare,ms_track,ms_detect,ms_total\n";
++                 "contrast,blur,saturated,ms_prepare,ms_track,ms_detect,ms_total,rejected_weak\n";
+ 
+     auto ns = [](double sec) { return static_cast<vio::Timestamp>(sec * 1e9); };
+     const vio::Timestamp t_first = session.imu.front().t + ns(start_offset);
+diff --git a/tests/test_frontend.cpp b/tests/test_frontend.cpp
+index 878eaca..5730ab5 100644
+--- a/tests/test_frontend.cpp
++++ b/tests/test_frontend.cpp
+@@ -226,6 +226,47 @@ KltResult run_klt(bool gyro) {
+     return r;
+ }
+ 
++void test_refill_trackability() {
++    const vio::Camera cam(fisheye(false));
++    vio::TrackerConfig cfg;
++    cfg.sky_mask = false;
++    vio::FrameInput in;
++    in.image = cv::Mat(cam.height(), cam.width(), CV_8U, cv::Scalar(6));
++    for (int y = 24; y + 16 < cam.height(); y += 40)
++        for (int x = 24; x + 16 < cam.width(); x += 40)
++            cv::rectangle(in.image, cv::Rect(x, y, 16, 16), cv::Scalar(7), cv::FILLED);
++    vio::Tracker weak(cam, cfg);
++    const auto rejected = weak.process(in);
++    check(rejected.added == 0 && rejected.rejected_weak > 0,
++          "refill rejects weak candidates", rejected.rejected_weak);
++
++    cv::theRNG().state = 12345;
++    cv::randu(in.image, 0, 255);
++    cv::GaussianBlur(in.image, in.image, cv::Size(0, 0), 2.5);
++    cv::normalize(in.image, in.image, 0, 255, cv::NORM_MINMAX);
++    vio::Tracker textured(cam, cfg);
++    const auto first = textured.process(in);
++    // The reference bypasses candidate screening but keeps identical detector settings.
++    vio::TrackerConfig reference_cfg = cfg;
++    reference_cfg.klt_min_eig = 1e-12;
++    vio::Tracker reference(cam, reference_cfg);
++    const auto reference_first = reference.process(in);
++    int matched = 0;
++    for (const auto& feature : textured.features())
++        for (const auto& expected : reference.features())
++            if (feature.uv == expected.uv) {
++                ++matched;
++                break;
++            }
++    check(reference_first.added > 0 && matched >= 0.98 * reference_first.added,
++          "textured refill retains at least 98% of the reference points", matched);
++    in.t = 33'333'333;
++    const auto second = textured.process(in);
++    check(first.added > 0 && second.attempted == first.added &&
++          second.tracked >= 0.95 * second.attempted,
++          "refilled points survive on identical textured frames", second.tracked);
++}
++
+ void test_klt() {
+     const KltResult on = run_klt(true), off = run_klt(false);
+     std::printf("     first frame: %d features, %d of %d grid cells occupied\n", on.first.total,
+@@ -245,5 +286,6 @@ int main() {
+     test_gyro_prediction();
+     test_rolling_shutter();
+     test_klt();
++    test_refill_trackability();
+     return failures == 0 ? 0 : 1;
+ }
