@@ -1,0 +1,12 @@
+trial 0 zero rejects refill matched 157 rejected total 0
+ms_detect median/p95 A, B [1.916 2.768] [4.292  4.9868] median ratio 2.240083507306889
+ms_total median/p95 A, B [7.641  9.6788] [10.092  11.0674] median ratio 1.320769532783667
+trial 1 zero rejects refill matched 157 rejected total 0
+ms_detect median/p95 A, B [1.926 2.679] [4.186  4.4138] median ratio 2.173416407061267
+ms_total median/p95 A, B [7.596  9.1626] [ 9.752 10.26 ] median ratio 1.2838335966298053
+trial 2 zero rejects refill matched 157 rejected total 0
+ms_detect median/p95 A, B [1.941 2.631] [4.229  5.2684] median ratio 2.1787738279237505
+ms_total median/p95 A, B [7.616 8.909] [ 9.813 14.609] median ratio 1.2884716386554622
+trial 3 zero rejects refill matched 157 rejected total 0
+ms_detect median/p95 A, B [1.921 2.65 ] [4.311  5.3834] median ratio 2.2441436751691826
+ms_total median/p95 A, B [7.43   8.6406] [10.163  12.1638] median ratio 1.3678331090174967

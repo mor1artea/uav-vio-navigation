@@ -1,0 +1,3 @@
+A=C on 154 rows across 55 non-timing and non-q_* fields
+B config differs only by explicit existing LK default 0.0001 and comments
+C config differs only by min_tracked_ratio
